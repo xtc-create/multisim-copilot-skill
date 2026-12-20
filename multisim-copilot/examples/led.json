@@ -1,0 +1,54 @@
+{
+ "title": "led",
+ "parts": [
+  {
+   "ref": "V1",
+   "kind": "dc_power",
+   "at": [
+    0,
+    8
+   ],
+   "value": 9
+  },
+  {
+   "ref": "R1",
+   "kind": "resistor",
+   "at": [
+    8,
+    0
+   ],
+   "value": "470"
+  },
+  {
+   "ref": "D1",
+   "kind": "led",
+   "at": [
+    16,
+    8
+   ]
+  },
+  {
+   "ref": "GND",
+   "kind": "ground",
+   "at": [
+    8,
+    15
+   ]
+  }
+ ],
+ "wires": [
+  [
+   "V1.1",
+   "R1.1"
+  ],
+  [
+   "R1.2",
+   "D1.A"
+  ],
+  [
+   "D1.K",
+   "GND.1",
+   "V1.2"
+  ]
+ ]
+}

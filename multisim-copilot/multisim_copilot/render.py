@@ -1,0 +1,78 @@
+"""PNG preview of a .ms14 drawing: part symbols, wires, labels. For checking layouts without Multisim."""
+from PIL import Image, ImageDraw
+
+from . import container, xmlio
+
+SHAPES = ('CODLineComp', 'CODMultiLineComp', 'CODPolygonComp', 'CODRectComp', 'CODEllipseComp', 'CIITArcComp')
+
+
+def _xf(e):
+    g = lambda k, d: float(e.get('Transformer-' + k, d))
+    return g('M00', 1), g('M01', 0), g('M10', 0), g('M11', 1), g('M20', 0), g('M21', 0)
+
+
+def _mul(a, b):   # apply a, then b
+    a00, a01, a10, a11, a20, a21 = a
+    b00, b01, b10, b11, b20, b21 = b
+    return (a00 * b00 + a01 * b10, a00 * b01 + a01 * b11, a10 * b00 + a11 * b10, a10 * b01 + a11 * b11,
+            a20 * b00 + a21 * b10 + b20, a20 * b01 + a21 * b11 + b21)
+
+
+def _pt(t, x, y):
+    return x * t[0] + y * t[2] + t[4], x * t[1] + y * t[3] + t[5]
+
+
+def _walk(e, t, out):
+    cls = e.get('Class')
+    inner = e[0] if e.tag == 'Item' and len(e) else e
+    if inner is not e:
+        cls = inner.get('Class')
+    here = _mul(_xf(inner), t) if 'Transformer-M00' in inner.attrib else t
+    if cls in SHAPES:
+        if inner.get('pt0X') is not None:
+            pts = [(float(inner.get('pt0X')), float(inner.get('pt0Y'))), (float(inner.get('pt1X')), float(inner.get('pt1Y')))]
+        else:
+            p = inner.find('Points')
+            pts = [(float(i.get('X')), float(i.get('Y'))) for i in p] if p is not None else []
+        if cls in ('CODRectComp', 'CODEllipseComp') and len(pts) == 2:
+            (x0, y0), (x1, y1) = pts
+            pts = [(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]
+        if pts:
+            out['lines'].append(([_pt(here, *p) for p in pts], cls == 'CODPolygonComp'))
+    elif cls in ('CIITSymTextCompName', 'CIITSymTextCompValue') and inner.get('Output'):
+        out['text'].append((_pt(here, 0, 0), xmlio.unstr(inner.get('Output'))))
+    elif cls == 'CIITLinkComp':
+        out['wires'].append([(float(i.get('X')), float(i.get('Y'))) for i in inner.find('Points')])
+        return
+    for child in (inner.find('Objects') if inner.find('Objects') is not None else []):
+        _walk(child, here, out)
+
+
+def render(path, png, scale=3):
+    root = xmlio.parse(container.read(path))
+    objs = next(root.iter('CODComposite')).find('Objects')
+    out = dict(lines=[], text=[], wires=[])
+    for item in objs:
+        _walk(item, (1, 0, 0, 1, 0, 0), out)
+    pts = [p for l, _ in out['lines'] for p in l] + [p for w in out['wires'] for p in w] + [p for p, _ in out['text']]
+    if not pts:
+        raise ValueError('nothing drawn')
+    x0, y0 = min(p[0] for p in pts) - 30, min(p[1] for p in pts) - 30
+    x1, y1 = max(p[0] for p in pts) + 60, max(p[1] for p in pts) + 30
+    img = Image.new('RGB', (int((x1 - x0) * scale), int((y1 - y0) * scale)), 'white')
+    d = ImageDraw.Draw(img)
+    f = lambda p: ((p[0] - x0) * scale, (p[1] - y0) * scale)
+    for l, fill in out['lines']:
+        if fill and len(l) > 2:
+            d.polygon([f(p) for p in l], outline='#1f3a93', fill='#1f3a93')
+        else:
+            d.line([f(p) for p in l], fill='#1f3a93', width=2)
+    for w in out['wires']:
+        d.line([f(p) for p in w], fill='#d62828', width=2)
+        for p in (w[0], w[-1]):
+            q = f(p)
+            d.ellipse([q[0] - 3, q[1] - 3, q[0] + 3, q[1] + 3], fill='#d62828')
+    for p, t in out['text']:
+        d.text(f(p), t.replace('\ue001', ' '), fill='black')
+    img.save(png)
+    return png

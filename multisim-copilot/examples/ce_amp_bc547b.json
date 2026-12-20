@@ -1,0 +1,103 @@
+{
+ "title": "ce_amp_bc547b",
+ "parts": [
+  {
+   "ref": "V1",
+   "kind": "dc_power",
+   "at": [
+    0,
+    14
+   ],
+   "value": 12
+  },
+  {
+   "ref": "R1",
+   "kind": "resistor",
+   "at": [
+    10,
+    6
+   ],
+   "rot": 90,
+   "value": "47k"
+  },
+  {
+   "ref": "R2",
+   "kind": "resistor",
+   "at": [
+    10,
+    23
+   ],
+   "rot": 90,
+   "value": "10k"
+  },
+  {
+   "ref": "RC",
+   "kind": "resistor",
+   "at": [
+    20,
+    6
+   ],
+   "rot": 90,
+   "value": "2.2k"
+  },
+  {
+   "ref": "Q1",
+   "kind": "bjt_npn",
+   "at": [
+    19,
+    15
+   ],
+   "part": "BC547B"
+  },
+  {
+   "ref": "RE",
+   "kind": "resistor",
+   "at": [
+    20,
+    23
+   ],
+   "rot": 90,
+   "value": "1k"
+  },
+  {
+   "ref": "GND",
+   "kind": "ground",
+   "at": [
+    10,
+    29
+   ]
+  }
+ ],
+ "wires": [
+  [
+   "V1.1",
+   "R1.1",
+   "RC.1"
+  ],
+  [
+   "R1.2",
+   "Q1.B",
+   "R2.1"
+  ],
+  [
+   "RC.2",
+   "Q1.C"
+  ],
+  [
+   "Q1.E",
+   "RE.1"
+  ],
+  [
+   "RE.2",
+   "GND.1"
+  ],
+  [
+   "R2.2",
+   "GND.1"
+  ],
+  [
+   "V1.2",
+   "GND.1"
+  ]
+ ]
+}

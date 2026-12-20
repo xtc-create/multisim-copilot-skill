@@ -1,0 +1,699 @@
+"""Build a .ms14 from parts and wires.
+
+    d = Design('divider')
+    r1 = d.add('resistor', 'R1', 10, 5, value='10k')
+    v1 = d.add('dc_power', 'V1', 2, 8, value=12)
+    g = d.add('ground', '0', 2, 14)
+    d.wire(v1['1'], r1['1']); d.wire(r1['2'], ...); d.save('divider.ms14')
+
+Positions are grid cells (1 cell = 9 Multisim units, the sheet's snap grid). Parts are copied from bundles cut out
+of files Multisim saved (parts.py) and get fresh IDs and GUIDs; wires are routed with one bend.
+"""
+import copy
+import math
+import os
+import re
+import uuid
+
+from . import container, parts, xmlio
+
+GRID = 9
+HERE = os.path.dirname(os.path.abspath(__file__))
+DATA = os.path.join(HERE, 'data')
+ID_ATTRS = ('ID', 'CiID', 'CiComponent', 'Component', 'PortID', 'SymCompID', 'Connect1', 'Connect2', 'Node', 'NodeText')
+ROT = {0: (1, 0, 0, 1), 90: (0, 1, -1, 0), 180: (-1, 0, 0, -1), 270: (0, -1, 1, 0)}   # M00 M01 M10 M11
+
+
+def _guid():
+    return '{%s}' % str(uuid.uuid4()).upper()
+
+
+def _num(v):
+    return ('%g' % v) if v != int(v) else str(int(v))
+
+
+def _xf(e):
+    g = lambda k, d: float(e.get('Transformer-' + k, d))
+    return g('M00', 1), g('M01', 0), g('M10', 0), g('M11', 1), g('M20', 0), g('M21', 0)
+
+
+def _apply(t, x, y):
+    m00, m01, m10, m11, m20, m21 = t
+    return x * m00 + y * m10 + m20, x * m01 + y * m11 + m21
+
+
+class Pin:
+    def __init__(self, part, name, connector, port_id):
+        self.part, self.name, self.connector, self.port_id = part, name, connector, port_id
+
+    @property
+    def xy(self):
+        sym = self.part.symbol[0]
+        pin_sym = self.part.pin_symbols[self.name]
+        x, y = float(self.connector.get('ptCenterX')), float(self.connector.get('ptCenterY'))
+        x, y = _apply(_xf(pin_sym), x, y)
+        x, y = _apply(_xf(sym), x, y)
+        return int(round(x)), int(round(y))
+
+    @property
+    def out(self):
+        """Unit step (dx, dy) pointing away from the part body, from the pin's lead line."""
+        sym, ps = _xf(self.part.symbol[0]), _xf(self.part.pin_symbols[self.name])
+        lead = next(self.part.pin_symbols[self.name].iter('CODLineComp'), None)
+        x, y = self.xy
+        if lead is None:
+            return (0, -1)
+        ends = [_apply(sym, *_apply(ps, float(lead.get(k + 'X')), float(lead.get(k + 'Y')))) for k in ('pt0', 'pt1')]
+        inner = max(ends, key=lambda p: abs(p[0] - x) + abs(p[1] - y))
+        dx, dy = x - inner[0], y - inner[1]
+        return ((1 if dx > 0 else -1), 0) if abs(dx) >= abs(dy) else (0, (1 if dy > 0 else -1))
+
+    @property
+    def inner(self):
+        """Point where the pin's lead meets the body."""
+        dx, dy = self.out
+        x, y = self.xy
+        lead = next(self.part.pin_symbols[self.name].iter('CODLineComp'), None)
+        n = 1 if lead is None else max(1, round(abs(float(lead.get('pt1X')) - float(lead.get('pt0X'))) +
+                                              abs(float(lead.get('pt1Y')) - float(lead.get('pt0Y')))) / GRID)
+        return x - dx * GRID * n, y - dy * GRID * n
+
+    def __repr__(self):
+        return '%s.%s' % (self.part.refdes, self.name)
+
+
+class Part:
+    def __init__(self, refdes, kind, comp_item, ports, symbol):
+        self.refdes, self.kind, self.comp_item, self.ports, self.symbol = refdes, kind, comp_item, ports, symbol
+        self.pin_symbols, self.pins = {}, {}
+        port_name = {p.get('CiID'): xmlio.unstr(p[0].get('LocalName')) for p in ports}
+        for ps in symbol.iter('CIITPinSymbolComp'):
+            name = xmlio.unstr(ps.get('PinName'))
+            self.pin_symbols[name] = ps
+            conn = next(ps.iter('CIITPinConnectorComp'))
+            self.pins[name] = Pin(self, name, conn, ps.get('PortID'))
+            assert port_name.get(ps.get('PortID')) is not None, 'pin %s has no port' % name
+
+    def __getitem__(self, name):
+        if name not in self.pins:
+            raise KeyError('%s has pins %s, not %r' % (self.refdes, sorted(self.pins), name))
+        return self.pins[name]
+
+
+class Design:
+    def __init__(self, title, template=None, library=None):
+        self.title = re.sub(r'[^\w\-]', '_', title)
+        self.root = xmlio.parse(container.read(template or os.path.join(DATA, 'empty.ms14')))
+        self.lib = parts.load_library(library or default_library())
+        self.diagram = next(self.root.iter('CIITDiagram'))
+        self.elements = self.diagram.find('Elements')
+        self.circuit_item = next(i for i in self.elements if i.get('Class') == 'CiCircuit')
+        self.circuit = self.circuit_item[0]
+        comp = next(self.diagram.iter('CODComposite'))
+        self.objects, self.refs = comp.find('Objects'), comp.find('ReferencedComponents')
+        sheet = next(e for e in self.root.iter() if e.get('Class') == 'CSheetComponent')
+        sub = next(e for e in self.root.iter() if e.get('DocType') == '&ASCSCH_CAPDESIGN')
+        self.tree_guids = '%s/%s/' % (sheet.get('GUID'), sub.get('SheetID'))
+        ids = [int(v) for e in self.root.iter() for k, v in e.attrib.items() if k in ID_ATTRS and v.isdigit()]
+        self._next = max(ids + [0]) + 1000
+        self.parts, self.wires, self.used = [], [], {}
+
+    def _id(self):
+        self._next += 8
+        return str(self._next)
+
+    # ---------- parts
+    def add(self, kind, refdes, x, y, rot=0, value=None, model=None, freq=None):
+        """Place a part from the library at grid cell (x, y). value: '10k', '100n', 12 ...; model: catalog part
+        dict (catalog.Catalog.part) to swap the SPICE model of a transistor/diode bundle."""
+        if kind not in self.lib['parts']:
+            raise KeyError('no %r in the part library (have %s)' % (kind, sorted(self.lib['parts'])))
+        b = self.lib['parts'][kind]
+        comp_item = xmlio.parse(b['component'])
+        ports = [xmlio.parse(p) for p in b['ports']]
+        symbol = xmlio.parse(b['symbol'])
+        pieces = [comp_item] + ports + [symbol]
+        for c in symbol.iter('CIITPinConnectorComp'):          # forget the donor's wires
+            cl = c.find('ConnectList')
+            if cl is not None:
+                for k in list(cl):
+                    cl.remove(k)
+        for p in ports:
+            nodes = p[0].find('Nodes')
+            for k in list(nodes):
+                nodes.remove(k)
+        remap = {}
+        for piece in pieces:
+            for e in piece.iter():
+                for k in ('ID', 'CiID'):
+                    v = e.get(k)
+                    if v and v.isdigit() and v not in remap and (e.tag == 'Item' and len(e) or k == 'CiID' and e.get('Class')):
+                        remap[v] = self._id()
+        for piece in pieces:
+            for e in piece.iter():
+                for k in ID_ATTRS:
+                    if e.get(k) in remap:
+                        e.set(k, remap[e.get(k)])
+        comp = comp_item[0]
+        comp.set('Circuit', self.circuit_item.get('CiID'))
+        for p in ports:
+            p[0].set('Component', comp_item.get('CiID'))
+        old_guid, guid = comp.get('InstanceID'), _guid()
+        comp.set('InstanceID', guid)
+        comp.set('LocalName', xmlio.s(refdes))
+        for t in symbol.iter('CIITSymTextCompName'):
+            t.set('Output', xmlio.s(refdes if kind != 'ground' else ''))
+        sym = symbol[0]
+        rotate_drawing(sym, rot)
+        sym.set('Transformer-M20', '0')
+        sym.set('Transformer-M21', '0')
+        pts = []                                   # centre the pins on the cell; shift in whole grid steps
+        for ps in symbol.iter('CIITPinSymbolComp'):
+            c = next(ps.iter('CIITPinConnectorComp'))
+            pts.append(_apply(_xf(sym), *_apply(_xf(ps), float(c.get('ptCenterX')), float(c.get('ptCenterY')))))
+        cx = (min(p[0] for p in pts) + max(p[0] for p in pts)) / 2
+        cy = (min(p[1] for p in pts) + max(p[1] for p in pts)) / 2
+        tx, ty = x * GRID - cx, y * GRID - cy                     # centre on the cell, then snap the pins to the grid
+        snap = lambda v: math.floor(v / GRID + 0.5) * GRID       # not round(): it rounds .5 to even
+        tx += snap(pts[0][0] + tx) - (pts[0][0] + tx)
+        ty += snap(pts[0][1] + ty) - (pts[0][1] + ty)
+        sym.set('Transformer-M20', _num(round(tx, 6)))
+        sym.set('Transformer-M21', _num(round(ty, 6)))
+        place_labels(sym, rot)
+        if value is not None or freq is not None:
+            self._set_value(kind, comp, symbol, value if value is not None else 1, freq)
+        if model is not None:
+            self._set_model(b, comp, symbol, model)
+        self.elements.insert(list(self.elements).index(self.circuit_item), comp_item)
+        for p in ports:
+            self.elements.insert(list(self.elements).index(self.circuit_item), p)
+        self.objects.append(symbol)
+        ET_item(self.circuit.find('Components'), comp_item.get('CiID'))
+        part = Part(refdes, kind, comp_item, ports, symbol)
+        part.guid, part.bundle = guid, b
+        self.parts.append(part)
+        return part
+
+    def _set_value(self, kind, comp, symbol, value, freq=None):
+        """Write a value everywhere the kind keeps it (text fields, parameter list, label)."""
+        text = value if isinstance(value, str) else _num(value)
+        num = _num(parse_value(text))
+        pl = next(comp.iter('CiaParamList'), None)
+        params = pl.find('parameters') if pl is not None else None
+        doubles = pl.find('doubles') if pl is not None else None
+
+        def param(i, t):
+            if params is not None and len(params) > i:
+                params[i].set('Value', xmlio.s(t))
+                if doubles is not None and len(doubles) > i:
+                    doubles[i].set('Value', _num(parse_value(t)))
+        units = {'resistor': 'Ω', 'capacitor': 'F', 'inductor': 'H', 'potentiometer': 'Ω'}
+        if kind in units:
+            cs = list(comp.iter('CiaCString'))
+            cs[1].set('String', xmlio.s(text))
+            cs[2].set('String', xmlio.s(text + units[kind]))
+            param(1 if kind != 'potentiometer' else 5, text)
+            show = text + units[kind]
+        elif kind in ('dc_power', 'vcc'):
+            param(1, text)
+            show = text + 'V '
+        elif kind in ('ac_voltage', 'ac_power'):
+            param(1, text)
+            f = freq if freq is not None else xmlio.unstr(params[5].get('Value')) if params is not None else '1k'
+            f = f if isinstance(f, str) else _num(f)
+            param(5, f)
+            show = '%sVpk \n%sHz \n0\u00b0 ' % (text, f)
+        else:
+            raise ValueError('setting a value on %s is not supported yet' % kind)
+        for t in symbol.iter('CIITSymTextCompValue'):
+            t.set('Output', xmlio.s(show))
+
+    def _set_model(self, bundle, comp, symbol, part):
+        sec = part['sections'][0]
+        if not sec.get('model') or sec.get('model_id') == 'DUMMY':
+            raise ValueError('%s has no SPICE model in the database; pick another part' % part['name'])
+        old, model = bundle['name'], sec['model'].replace('\r\n', '\n')
+        old_tmpl = next((xmlio.unstr(e.get('String')) for e in comp.iter('CiaSpiceTmpltExprt')), None)
+        for e in comp.iter('CiaSpiceTmpltExprt'):         # .MODEL and .SUBCKT parts need different templates
+            if sec.get('template'):
+                e.set('String', xmlio.s(sec['template']))
+        for c in comp.iter('CiaCollString'):
+            for it in c.find('strings'):
+                v = xmlio.unstr(it.get('Value', ''))
+                if v == old:
+                    it.set('Value', xmlio.s(part['name']))
+                elif v.upper().startswith('.MODEL') or v.upper().startswith('.SUBCKT'):
+                    it.set('Value', xmlio.s(model))
+                elif old_tmpl and sec.get('template') and v.strip() == old_tmpl.strip():
+                    it.set('Value', xmlio.s(sec['template']))
+        for t in symbol.iter('CIITSymTextCompValue'):
+            t.set('Output', xmlio.s(part['name']))
+
+    # ---------- wires
+    def wire(self, *pins):
+        """Connect pins in a chain: wire(a, b, c) = a-b and b-c."""
+        for a, b in zip(pins, pins[1:]):
+            self.wires.append((a, b))
+
+    def _nets(self):
+        parent = {}
+
+        def find(p):
+            while parent.setdefault(p, p) is not p:
+                p = parent[p]
+            return p
+        for a, b in self.wires:
+            parent[find(a)] = find(b)
+        groups = {}
+        for part in self.parts:
+            for pin in part.pins.values():
+                groups.setdefault(find(pin), []).append(pin)
+        return [g for g in groups.values() if len(g) > 1 or any(p.part.kind == 'ground' for p in g)]
+
+    def _boxes(self):
+        """Body box of every part: the box of its pins' inner ends, at least one cell thick."""
+        out = []
+        for p in self.parts:
+            pts = [q.inner for q in p.pins.values()]
+            x0, x1 = min(x for x, _ in pts), max(x for x, _ in pts)
+            y0, y1 = min(y for _, y in pts), max(y for _, y in pts)
+            if x1 - x0 < GRID:
+                x0, x1 = x0 - GRID, x1 + GRID
+            if y1 - y0 < GRID:
+                y0, y1 = y0 - GRID, y1 + GRID
+            out.append((p, x0, y0, x1, y1))
+        return out
+
+    def _route(self, a, b, taken):
+        """Wire a->b: leave each pin outward one cell, then the cheapest of a few orthogonal paths that keeps off
+        part bodies, other pins and wires already drawn (taken = list of segments)."""
+        (ax, ay), (bx, by) = a.xy, b.xy
+        sa = (ax + a.out[0] * GRID, ay + a.out[1] * GRID)
+        sb = (bx + b.out[0] * GRID, by + b.out[1] * GRID)
+        (x0, y0), (x1, y1) = sa, sb
+        xm, ym = (x0 + x1) // 2 // GRID * GRID, (y0 + y1) // 2 // GRID * GRID
+        mids = [[(x1, y0)], [(x0, y1)], [(xm, y0), (xm, y1)], [(x0, ym), (x1, ym)]]
+        candidates = [[(ax, ay), sa] + m + [sb, (bx, by)] for m in mids]   # always a short straight lead off each pin
+        if (ax == bx and a.out[1] == -b.out[1] != 0 and (by - ay) * a.out[1] > 0) or \
+           (ay == by and a.out[0] == -b.out[0] != 0 and (bx - ax) * a.out[0] > 0):
+            candidates.append([(ax, ay), (bx, by)])                          # pins face each other in line
+        boxes = [bx_ for bx_ in self._boxes()]
+        others = [q.xy for p in self.parts for q in p.pins.values() if q is not a and q is not b]
+
+        def clean(pts):
+            out = [pts[0]]
+            for p in pts[1:]:
+                if p == out[-1]:
+                    continue
+                if len(out) > 1 and (out[-2][0] == out[-1][0] == p[0] or out[-2][1] == out[-1][1] == p[1]):
+                    out[-1] = p
+                else:
+                    out.append(p)
+            return out
+
+        def cost(pts):
+            c = 0
+            segs = list(zip(pts, pts[1:]))
+            for i, ((px, py), (qx, qy)) in enumerate(segs):
+                lx, hx, ly, hy = min(px, qx), max(px, qx), min(py, qy), max(py, qy)
+                c += abs(qx - px) + abs(qy - py)
+                c += sum(5000 for ox, oy in others if lx <= ox <= hx and ly <= oy <= hy)
+                for part, x0_, y0_, x1_, y1_ in boxes:
+                    if lx < x1_ and hx > x0_ and ly < y1_ and hy > y0_:
+                        c += 3000
+                for (rx, ry), (sx, sy) in taken:   # running on top of another wire (a shared lead off one pin is fine)
+                    if {(rx, ry), (sx, sy)} & {(ax, ay), (bx, by)}:
+                        continue
+                    if px == qx == rx == sx and max(ly, min(ry, sy)) < min(hy, max(ry, sy)):
+                        c += 2000
+                    if py == qy == ry == sy and max(lx, min(rx, sx)) < min(hx, max(rx, sx)):
+                        c += 2000
+            if segs:   # first and last step must leave the pin outward
+                (p0, p1), (q0, q1) = segs[0], segs[-1]
+                if (p1[0] - p0[0]) * a.out[0] < 0 or (p1[1] - p0[1]) * a.out[1] < 0:
+                    c += 4000
+                if (q0[0] - q1[0]) * b.out[0] < 0 or (q0[1] - q1[1]) * b.out[1] < 0:
+                    c += 4000
+            return c + 20 * len(pts)
+        best = min((clean(c) for c in candidates if len(c) > 1), key=cost)
+        return best
+
+    def _bus(self, group):
+        """Rail for a net of 3+ pins that all point the same way up or down (a ground net always counts): every pin
+        drops straight onto one horizontal rail; ground symbols hang under it. Returns [(a, b, route)] or None."""
+        gnd = [q for q in group if q.part.kind == 'ground']
+        rest = [q for q in group if q.part.kind != 'ground']
+        if len(group) < 3 or not rest or any(q.out[0] for q in rest) or len({q.out[1] for q in rest}) != 1:
+            return None
+        down = rest[0].out[1] > 0
+        if gnd and not down:
+            return None
+        ys = [q.xy[1] for q in rest]
+        bus = (max(ys) + GRID) if down else (min(ys) - GRID)
+        for g in gnd:                                  # ground pin two cells under the rail
+            sym = g.part.symbol[0]
+            sym.set('Transformer-M21', _num(float(sym.get('Transformer-M21')) + bus + 2 * GRID - g.xy[1]))
+        pins = sorted(group, key=lambda q: q.xy[0])
+        out = []
+        for a, b in zip(pins, pins[1:]):
+            (ax, ay), (bx, by) = a.xy, b.xy
+            route = [(ax, ay), (ax, bus), (bx, bus), (bx, by)]
+            clean = [route[0]] + [p for i, p in enumerate(route[1:], 1) if p != route[i - 1]]
+            out.append((a, b, clean))
+        return out
+
+    def _edges(self, group):
+        """Shortest tree over a net's pins (Manhattan distance): which pin pairs get a wire."""
+        if len(group) < 2:
+            return []
+        done, rest, edges = [group[0]], list(group[1:]), []
+        dist = lambda p, q: abs(p.xy[0] - q.xy[0]) + abs(p.xy[1] - q.xy[1])
+        while rest:
+            a, b = min(((a, b) for a in done for b in rest), key=lambda e: dist(*e))
+            edges.append((a, b))
+            done.append(b)
+            rest.remove(b)
+        return edges
+
+    def _build_nets(self):
+        net_tpl = self.lib['net']
+        nodes_list = self.circuit.find('Nodes')
+        n = 0
+        stubbed = set()
+        taken = []
+
+        def stub(cls, id_):
+            if id_ not in stubbed:
+                stubbed.add(id_)
+                ET_sub(self.refs, 'Item', ID=id_, Class=cls)
+        for group in self._nets():
+            is_ground = any(p.part.kind == 'ground' for p in group)
+            if not is_ground:
+                n += 1
+            name = '0' if is_ground else str(n)
+            node = xmlio.parse(net_tpl['node'])
+            node_id = self._id()
+            node.set('CiID', node_id)
+            ci = node[0]
+            ci.set('LocalName', xmlio.s(name))
+            ci.set('Circuit', self.circuit_item.get('CiID'))
+            pl = ci.find('Ports')
+            for k in list(pl):
+                pl.remove(k)
+            for p in group:
+                ET_item(pl, p.port_id)
+                port = next(pt for pt in p.part.ports if pt.get('CiID') == p.port_id)
+                ET_item(port[0].find('Nodes'), node_id)
+            self.elements.insert(list(self.elements).index(self.circuit_item), node)
+            ET_item(nodes_list, node_id)
+            bus = self._bus(group)
+            links = [(a, b) for a, b, _ in bus] if bus else self._edges(group)
+            fixed = {(a, b): r for a, b, r in bus} if bus else {}
+            if not links:
+                continue
+            text = xmlio.parse(net_tpl['nodetext'])
+            text_id = self._id()
+            text.set('ID', text_id)
+            x0, y0 = links[0][0].xy
+            text[0].set('Transformer-M20', str(x0 + 3))
+            text[0].set('Transformer-M21', str(y0 - 14))
+            text[0].set('Output', '')
+            tl = text[0].find('Links')
+            for k in list(tl):
+                tl.remove(k)
+            for a, b in links:
+                link = xmlio.parse(net_tpl['link'])
+                link_id = self._id()
+                link.set('ID', link_id)
+                L = link[0]
+                ends = []
+                for pin, xy in ((a, a.xy), (b, b.xy)):
+                    end = xmlio.parse(net_tpl['end'])
+                    end_id = self._id()
+                    end.set('ID', end_id)
+                    end[0].set('CenterX', str(xy[0]))
+                    end[0].set('CenterY', str(xy[1]))
+                    cl = end[0].find('ConnectList')
+                    for k in list(cl):
+                        cl.remove(k)
+                    conn_id = pin_connector_id(pin)
+                    ET_sub(cl, 'Item', ID=conn_id, Class='CIITPinConnectorComp')
+                    ET_sub(pin.connector.find('ConnectList'), 'Item', ID=end_id, Class='CODPinComp')
+                    self.refs.append(end)
+                    stub('CIITPinConnectorComp', conn_id)
+                    ends.append(end_id)
+                L.set('Connect1', ends[0])
+                L.set('Connect2', ends[1])
+                L.set('Node', node_id)
+                L.set('NodeText', text_id)
+                pts = L.find('Points')
+                for k in list(pts):
+                    pts.remove(k)
+                route = fixed.get((a, b)) or self._route(a, b, taken)
+                taken.extend(zip(route, route[1:]))
+                for x, y in route:
+                    ET_sub(pts, 'Item', X=str(int(x)), Y=str(int(y)))
+                mi = L.find('ElectricalObject').find('ModifierInfo')
+                for k in list(mi):
+                    mi.remove(k)
+                self.objects.append(link)
+                stub('CIITLinkComp', link_id)
+                ET_sub(tl, 'Item', ID=link_id, Class='CIITLinkComp')
+            self.objects.append(text)
+            stub('CODNodeTextComp', text_id)
+
+    # ---------- bookkeeping
+    def _bookkeeping(self, path):
+        file_ = os.path.abspath(path)
+        cir = next(self.root.iter('CIRToInfoMap'))
+        guids = next(self.root.iter('RefDesGUIDsForSave'))
+        vpins = next(self.root.iter('ComponentPins'))
+        vitem = ET_sub(vpins, 'Item', TreeInstanceProxy=xmlio.s(self.tree_guids))
+        vitems = ET_sub(vitem, 'Items')
+        prefixes = {}
+        for part in self.parts:
+            b = part.bundle
+            if b['info']:
+                info = b['info'].replace('{{FILE}}', file_).replace('{{TITLE}}', self.title)
+                e = xmlio.parse(info)
+                e.set('CIRKey', xmlio.s(part.refdes))
+                prefix = re.sub(r'\d+$', '', part.refdes)
+                number = part.refdes[len(prefix):] or '0'
+                ri = e.find('RefDesInfo')
+                ri.set('IRPrefix', xmlio.s(prefix))
+                ri.set('IRNumber', number)
+                d = ri.find('RefDesInfoData')
+                d.set('RefDes', re.sub(r'(!0!0!0)[^!]*(!0)', lambda m: m.group(1) + part.refdes + m.group(2), d.get('RefDes'), 1))
+                d.set('Prefix', xmlio.s(prefix))
+                d.set('Number', number)
+                cir.append(e)
+                prefixes.setdefault(prefix, []).append(int(number) if number.isdigit() else 0)
+            ET_sub(guids, 'Item', TreeInstancePath=xmlio.s('/%s/%s//%s/1/' % (file_, os.path.basename(file_), self.title)),
+                   TreeInstanceGuidPath=xmlio.s(self.tree_guids), CiCompGUID=xmlio.s(part.guid), InstanceGUID=_guid(),
+                   Gateswap='-1', Pinswap='-1', ComponentSpaceing='-1', AnimationState='0', ComponentGroup='')
+            for v in b['vpins']:
+                e = xmlio.parse(v)
+                e.set('GUID', part.guid)
+                e.set('lastnet', '')
+                vitems.append(e)
+        usage = next(self.root.iter('RefDesPrefixUsageMap'))
+        for prefix, nums in sorted(prefixes.items()):
+            u = ET_sub(usage, 'RefDesPrefixUsage', RefDes=xmlio.s(prefix), Class='CIITRefDesPrefixUsage',
+                       Prefix=xmlio.s(prefix), NextNumber='1')
+            inner = ET_sub(u, 'RefDesPrefixUsage')
+            for k in sorted(nums):
+                ET_sub(inner, 'NumbersUsedVTwo', NumberUsed=str(k + 1))
+            ET_sub(u, 'MultisectionUsage')
+
+    def _center(self, cx=480, cy=360):
+        """Move the whole circuit to the middle of the sheet (border is 960 x 720 units)."""
+        pts = [q.xy for p in self.parts for q in p.pins.values()]
+        if not pts:
+            return
+        dx = int(round((cx - (min(x for x, _ in pts) + max(x for x, _ in pts)) / 2) / GRID)) * GRID
+        dy = int(round((cy - (min(y for _, y in pts) + max(y for _, y in pts)) / 2) / GRID)) * GRID
+        for p in self.parts:
+            sym = p.symbol[0]
+            sym.set('Transformer-M20', _num(float(sym.get('Transformer-M20')) + dx))
+            sym.set('Transformer-M21', _num(float(sym.get('Transformer-M21')) + dy))
+
+    def _align(self, reach=5):
+        """Line up facing pins so their wire is straight: when two parts share a 2-pin net, the pins point at each
+        other and they are at most `reach` cells apart sideways, slide the smaller part (moved once at most)."""
+        moved = set()
+        for group in self._nets():
+            pins = [q for q in group if q.part.kind != 'ground']
+            if len(pins) != 2 or pins[0].part is pins[1].part:
+                continue
+            a, b = sorted(pins, key=lambda q: len(q.part.pins))      # a = smaller part
+            if a.part in moved:
+                continue
+            (ax, ay), (bx, by) = a.xy, b.xy
+            gap = lambda along, out: 0 if along * out >= 2 * GRID else along - out * 2 * GRID   # keep 2 cells apart
+            if a.out[0] == 0 and b.out[0] == 0 and a.out[1] == -b.out[1]:
+                d = (bx - ax, gap(by - ay, a.out[1]))                # vertical pins: same x
+                side = abs(d[0])
+            elif a.out[1] == 0 and b.out[1] == 0 and a.out[0] == -b.out[0]:
+                d = (gap(bx - ax, a.out[0]), by - ay)                # horizontal pins: same y
+                side = abs(d[1])
+            else:
+                continue
+            if 0 < side <= reach * GRID or (side == 0 and d != (0, 0)):
+                sym = a.part.symbol[0]
+                sym.set('Transformer-M20', _num(float(sym.get('Transformer-M20')) + d[0]))
+                sym.set('Transformer-M21', _num(float(sym.get('Transformer-M21')) + d[1]))
+                moved.add(a.part)
+
+    def save(self, path, center=True):
+        self._align()
+        if center:
+            self._center()
+        self._build_nets()
+        self._bookkeeping(path)
+        for e in self.root.iter():
+            if e.get('Title', '').startswith('&ASC') and e.get('DocType') == '&ASCSCH_CAPDESIGN':
+                e.set('Title', xmlio.s(self.title))
+            if e.get('Class') == 'CSheetComponent':
+                e.set('SheetName', xmlio.s(self.title))
+        container.write(xmlio.serialize(self.root), path)
+        return path
+
+    def report(self):
+        """Text summary: every part's pins in grid cells, and the nets."""
+        lines = ['parts (pin: grid x,y):']
+        for p in self.parts:
+            pins = ', '.join('%s %d,%d' % (n, q.xy[0] // GRID, q.xy[1] // GRID) for n, q in p.pins.items())
+            lines.append('  %-6s %-14s %s' % (p.refdes, p.kind, pins))
+        lines.append('nets:')
+        n = 0
+        for g in self._nets():
+            gnd = any(q.part.kind == 'ground' for q in g)
+            n += not gnd
+            lines.append('  %s: %s' % ('0' if gnd else n, ' '.join(map(repr, g))))
+        return '\n'.join(lines)
+
+
+TEXTS = ('CIITSymTextCompName', 'CIITSymTextCompValue', 'CIITSymTextCompLocation')
+
+
+def _mul(a, b):
+    """Transform a, then b (row vectors, Multisim's M00..M21 layout)."""
+    a00, a01, a10, a11, a20, a21 = a
+    b00, b01, b10, b11, b20, b21 = b
+    return (a00 * b00 + a01 * b10, a00 * b01 + a01 * b11, a10 * b00 + a11 * b10, a10 * b01 + a11 * b11,
+            a20 * b00 + a21 * b10 + b20, a20 * b01 + a21 * b11 + b21)
+
+
+def _set_xf(e, t):
+    for k, v in zip(('M00', 'M01', 'M10', 'M11', 'M20', 'M21'), t):
+        e.set('Transformer-' + k, _num(round(v, 6)))
+
+
+def rotate_drawing(sym, rot):
+    """Rotate a part the way Multisim does: turn the drawing (shapes, pins), keep the labels upright."""
+    if not rot % 360:
+        return
+    r = ROT[rot % 360] + (0, 0)
+    for item in sym.find('Objects'):
+        child = item[0] if len(item) else None
+        if child is None or child.get('Class') in TEXTS:
+            continue
+        _set_xf(child, _mul(_xf(child), r))
+
+
+def body_box(sym):
+    """Box of a part's drawing (shapes only: no pin leads, no labels), in the symbol's own coordinates."""
+    pts = []
+    for item in sym.find('Objects'):
+        child = item[0] if len(item) else None
+        if child is None or child.get('Class') in TEXTS or child.get('Class') in ('CIITPinSymbolComp', 'CIITSymbolBorderRect'):
+            continue
+        t = _xf(child)
+        if child.get('pt0X') is not None:
+            raw = [(float(child.get(k + 'X')), float(child.get(k + 'Y'))) for k in ('pt0', 'pt1')]
+        else:
+            p = child.find('Points')
+            raw = [(float(i.get('X')), float(i.get('Y'))) for i in p] if p is not None else []
+        pts += [_apply(t, x, y) for x, y in raw]
+    if not pts:
+        return None
+    return min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts)
+
+
+def place_labels(sym, rot):
+    """Labels where Multisim puts them. Not rotated: untouched (the part's own spots). Rotated: Multisim's spots for
+    the new direction, measured from the drawing - vertical: just right of it, upper half; horizontal: name above,
+    value below."""
+    if not rot % 360:
+        return
+    box = body_box(sym)
+    if box is None:
+        return
+    x0, y0, x1, y1 = box
+    if (y1 - y0) >= (x1 - x0):     # vertical
+        cy = (y0 + y1) / 2
+        spots = {'CIITSymTextCompName': (x1 + 1.5, cy - 24), 'CIITSymTextCompValue': (x1 + 1.5, cy - 8),
+                 'CIITSymTextCompLocation': (x1 + 1.5, cy)}
+    else:                          # horizontal
+        spots = {'CIITSymTextCompName': (x0 + 5, y0 - 16), 'CIITSymTextCompValue': (x0 - 2, y1 + 2),
+                 'CIITSymTextCompLocation': (x0 - 2, y1 + 10)}
+    for item in sym.find('Objects'):
+        child = item[0] if len(item) else None
+        if child is not None and child.get('Class') in spots:
+            _set_xf(child, (1, 0, 0, 1) + tuple(round(v) for v in spots[child.get('Class')]))
+
+
+def home():
+    """Folder for data built from the user's own Multisim (catalog, part library)."""
+    return os.environ.get('MULTISIM_COPILOT_HOME') or os.path.join(os.path.expanduser('~'), '.multisim-copilot')
+
+
+def default_library():
+    for p in (os.path.join(DATA, 'donors.json'), os.path.join(home(), 'donors.json')):
+        if os.path.exists(p):
+            return p
+    raise FileNotFoundError('no part library: run  python -m multisim_copilot setup  (needs Multisim installed)')
+
+
+def default_catalog():
+    """Path of the parts database: the user's own (setup) or the bundled one (unpacked on first use)."""
+    own = os.path.join(home(), 'msdb.sqlite')
+    if os.path.exists(own):
+        return own
+    packed = os.path.join(DATA, 'msdb.sqlite.gz')
+    if os.path.exists(packed):
+        import gzip
+        import shutil
+        os.makedirs(home(), exist_ok=True)
+        with gzip.open(packed) as src, open(own + '.part', 'wb') as dst:
+            shutil.copyfileobj(src, dst)
+        os.replace(own + '.part', own)
+        shutil.copy(os.path.join(DATA, 'families.json'), os.path.join(home(), 'families.json'))
+        return own
+    return None
+
+
+def pin_connector_id(pin):
+    for item in pin.part.symbol.iter('Item'):
+        if item.get('Class') == 'CIITPinConnectorComp' and len(item) and item[0] is pin.connector:
+            return item.get('ID')
+    raise ValueError('pin connector without an ID: %r' % pin)
+
+
+def ET_sub(parent, tag, **attrs):
+    import xml.etree.ElementTree as ET
+    return ET.SubElement(parent, tag, attrs)
+
+
+def ET_item(parent, ciid):
+    return ET_sub(parent, 'Item', CiID=ciid)
+
+
+def parse_value(text):
+    m = re.match(r'\s*([-+\d.eE]+)\s*([a-zA-Zµ]*)', str(text))
+    if not m:
+        raise ValueError('bad value %r' % text)
+    mult = {'f': 1e-15, 'p': 1e-12, 'n': 1e-9, 'u': 1e-6, 'µ': 1e-6, 'm': 1e-3, 'k': 1e3, 'K': 1e3, 'M': 1e6,
+            'meg': 1e6, 'Meg': 1e6, 'G': 1e9, 'V': 1, '': 1}
+    s = m.group(2)
+    return float(m.group(1)) * mult.get(s, mult.get(s[:3], mult.get(s[:1], 1)))

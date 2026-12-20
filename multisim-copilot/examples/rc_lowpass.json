@@ -1,0 +1,57 @@
+{
+ "title": "rc_lowpass",
+ "parts": [
+  {
+   "ref": "V1",
+   "kind": "ac_voltage",
+   "at": [
+    0,
+    8
+   ],
+   "value": 1,
+   "freq": "1k"
+  },
+  {
+   "ref": "R1",
+   "kind": "resistor",
+   "at": [
+    8,
+    0
+   ],
+   "value": "1k"
+  },
+  {
+   "ref": "C1",
+   "kind": "capacitor",
+   "at": [
+    16,
+    8
+   ],
+   "rot": 90,
+   "value": "100n"
+  },
+  {
+   "ref": "GND",
+   "kind": "ground",
+   "at": [
+    8,
+    15
+   ]
+  }
+ ],
+ "wires": [
+  [
+   "V1.1",
+   "R1.1"
+  ],
+  [
+   "R1.2",
+   "C1.1"
+  ],
+  [
+   "C1.2",
+   "GND.1",
+   "V1.2"
+  ]
+ ]
+}
