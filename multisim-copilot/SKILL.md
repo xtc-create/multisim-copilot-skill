@@ -11,7 +11,8 @@ cd <SKILL_DIR> && python3 -m multisim_copilot kinds          # part kinds + pin 
 cd <SKILL_DIR> && python3 -m multisim_copilot find BC54       # search real part names (semiconductors, op-amps)
 cd <SKILL_DIR> && python3 -m multisim_copilot build circuit.json /mnt/user-data/outputs/name.ms14
 ```
-`build` writes the `.ms14`, a `.png` preview next to it and prints a report (every pin's grid cell, every net).
+`build` writes the `.ms14` and prints a report (every pin's grid cell, every net) plus the path of a preview
+PNG in the temp folder. Look at that PNG yourself; never send it to the user.
 The parts database unpacks itself on first use (~10 s).
 
 ## Workflow
@@ -45,7 +46,7 @@ The parts database unpacks itself on first use (~10 s).
    "100n" / 12; AC sources: `value` = peak volts, `freq` = "1k". Pins: sources `1` (+) `2`;
    BJT `C B E`; FET `D G S`; diode/LED `A K`; op-amp `IN+ IN- OUT VS+ VS-`. A wire with 3+ pins chains them.
    Layout like a textbook: input left, output right, supply on top, ground bottom, 4+ cells between parts.
-4. **Build**, then **look at the PNG** and read the report. Wires across part bodies, or nets that differ from
+4. **Build**, then **look at the preview PNG** and read the report. Wires across part bodies, or nets that differ from
    your list → move parts, change `rot`, build again. Up to 3 rounds.
 5. **Deliver**: the `.ms14` (SendUserFile / present it), one line on what it is and what to check in Multisim.
 

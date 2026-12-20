@@ -1,4 +1,6 @@
 """PNG preview of a .ms14 drawing: part symbols, wires, labels. For checking layouts without Multisim."""
+import os
+import tempfile
 from PIL import Image, ImageDraw
 
 from . import container, xmlio
@@ -48,7 +50,12 @@ def _walk(e, t, out):
         _walk(child, here, out)
 
 
-def render(path, png, scale=3):
+def render(path, png=None, scale=3):
+    """Draw the .ms14 to a PNG. Default place is a temp folder, so users only see their .ms14."""
+    if png is None:
+        d = os.path.join(tempfile.gettempdir(), 'multisim-copilot')
+        os.makedirs(d, exist_ok=True)
+        png = os.path.join(d, os.path.splitext(os.path.basename(path))[0] + '.png')
     root = xmlio.parse(container.read(path))
     objs = next(root.iter('CODComposite')).find('Objects')
     out = dict(lines=[], text=[], wires=[])

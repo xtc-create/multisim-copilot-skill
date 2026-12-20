@@ -1,6 +1,6 @@
 """python -m multisim_copilot <command>
 
-  build circuit.json out.ms14                     write a .ms14 (+ out.png preview and a report)
+  build circuit.json out.ms14                     write a .ms14 (+ a report; preview PNG goes to temp)
   kinds                                           part kinds and their pins
   find TEXT                                       search part names in the Multisim database
   info NAME                                       one part: family, pins, model
@@ -26,9 +26,10 @@ def main(argv=None):
         from .writer import default_catalog
         db = default_catalog()
         d = spec.build(rest[0], rest[1], catalog=Catalog(db) if db else None)
-        render.render(rest[1], rest[1][:-5] + '.png')
+        png = render.render(rest[1])
         print(d.report())
-        print('wrote', rest[1], 'and', rest[1][:-5] + '.png')
+        print('wrote', rest[1])
+        print('preview (temp):', png)
     elif cmd == 'kinds':
         from . import spec
         for k, pins in spec.kinds().items():
@@ -40,7 +41,7 @@ def main(argv=None):
         print('\n'.join(c.find(rest[0])) if cmd == 'find' else json.dumps(c.part(rest[0]), indent=1, default=str))
     elif cmd == 'preview':
         from . import render
-        print(render.render(rest[0], rest[0][:-5] + '.png'))
+        print(render.render(rest[0]))
     elif cmd == 'mcp':
         from .mcp_server import main as m
         m()

@@ -34,13 +34,13 @@ get 2N3904, 2N3906, TIP31C, 1N4001 instead. Parts you name are always used exact
 A `.ms14` is compressed XML. The skill has its own code that reads and writes that format (in
 `multisim-copilot/multisim_copilot/`). Each part is copied from a template Multisim itself saved, gets your
 values and the real model from the parts database, and wires are drawn pin to pin, leaving each pin outward and
-staying off other parts. Claude also gets a PNG preview and a report of all pins and nets, so it can fix its own
-layout before giving you the file.
+staying off other parts. Claude also gets a hidden preview image and a report of all pins and nets, so it can fix
+its own layout before giving you the file. You only get the `.ms14`.
 
 You can use the engine without Claude too:
 ```bash
 cd multisim-copilot
-python3 -m multisim_copilot build examples/rc_lowpass.json rc.ms14     # makes rc.ms14 + rc.png
+python3 -m multisim_copilot build examples/rc_lowpass.json rc.ms14     # makes rc.ms14 + prints a report
 ```
 The JSON format is explained in [`multisim-copilot/SKILL.md`](multisim-copilot/SKILL.md).
 
