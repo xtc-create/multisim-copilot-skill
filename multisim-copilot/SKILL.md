@@ -43,10 +43,13 @@ The parts database unpacks itself on first use (~10 s).
     "wires": [["V1.1", "R1.1"], ["R1.2", "Q1.B"], ["Q1.E", "GND.1", "V1.2"]]}
    ```
    `at` = grid cell (x right, y down; the circuit is centered on the sheet), `rot` 0/90/180/270, `value` "10k" /
-   "100n" / 12; AC sources: `value` = peak volts, `freq` = "1k". Pins: sources `1` (+) `2`;
+   "100n" / 12; sources (ac_voltage, ac_power, pulse_voltage): `value` = volts
+   only, plus `freq`, `offset`, `phase` fields (`{"value": "1", "freq": "1k"}`). Never `"1V 1kHz"` in `value`. Pins: sources `1` (+) `2`;
    BJT `C B E`; FET `D G S`; diode/LED `A K`; op-amp `IN+ IN- OUT VS+ VS-`. A wire with 3+ pins chains them.
    Layout like a textbook: input left, output right, supply on top, ground bottom, 4+ cells between parts.
-4. **Build**, then **look at the preview PNG** and read the report. Wires across part bodies, or nets that differ from
+4. **Build**. A bad value or parts/labels on top of each other stop the build with an error naming the part:
+   fix the spec and build again. Then **look at the preview PNG** and read the report (it lists every value
+   written). Wires across part bodies, or nets that differ from
    your list → move parts, change `rot`, build again. Up to 3 rounds.
 5. **Deliver**: the `.ms14` (SendUserFile / present it), one line on what it is and what to check in Multisim.
 
@@ -56,7 +59,7 @@ The parts database unpacks itself on first use (~10 s).
   circuit with the given values, tell the user which value to read in Multisim to check.
 
 ## Limits (0.1 base)
-- Values: resistor, capacitor, inductor, potentiometer, dc_power, vcc, ac sources (amplitude + freq). Others keep
+- Values: resistor, capacitor, inductor, potentiometer, dc_power, vcc, ac and pulse sources (value, freq, offset, phase). Others keep
   their defaults: tell the user to double-click and set them in Multisim.
 - No instruments or analyses in the file yet: tell the user where to put a multimeter / oscilloscope.
 - Symbols are ANSI style. The file has not been checked by Multisim: ask the user to report problems.

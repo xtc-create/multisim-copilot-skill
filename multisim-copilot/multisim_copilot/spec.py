@@ -12,12 +12,15 @@
 }
 
 at = grid cell [x, y] (x right, y down); rot = 0/90/180/270; value = text with SI prefix ("4.7k", "100n") or a number
-(AC sources: value = amplitude in V peak, freq = "1k");
+(ac_voltage/ac_power/pulse_voltage: value = amplitude, plus optional "freq", "offset", "phase", e.g.
+{"value": "1", "freq": "1k"}; a value that is not one number is refused);
 part = a catalog part name whose SPICE model replaces the kind's default (transistors, diodes).
 Every ground symbol is named "0" in Multisim, so ground refs are only labels in this file.
 A wire entry with more than two pins chains them: a-b, b-c.
 """
 import json
+
+KEYS = {'ref', 'kind', 'at', 'rot', 'value', 'freq', 'offset', 'phase', 'part'}
 
 from .writer import Design
 
@@ -29,6 +32,9 @@ def build(spec, out, catalog=None, library=None, template=None):
     refs = {}
     for p in spec['parts']:
         kind, ref = p['kind'], p['ref']
+        unknown = set(p) - KEYS
+        if unknown:
+            raise ValueError('%s: unknown field(s) %s (allowed: %s)' % (ref, ', '.join(sorted(unknown)), ', '.join(sorted(KEYS))))
         if ref in refs:
             raise ValueError('duplicate ref %s' % ref)
         model = None
@@ -38,7 +44,7 @@ def build(spec, out, catalog=None, library=None, template=None):
             model = catalog.part(p['part'])
         x, y = p.get('at', (0, 0))
         refs[ref] = d.add(kind, '0' if kind == 'ground' else ref, x, y, p.get('rot', 0), p.get('value'), model,
-                          p.get('freq'))
+                          p.get('freq'), p.get('offset'), p.get('phase'))
 
     def pin(s):
         ref, _, name = s.partition('.')

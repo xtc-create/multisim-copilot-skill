@@ -117,17 +117,21 @@ class Design:
         ids = [int(v) for e in self.root.iter() for k, v in e.attrib.items() if k in ID_ATTRS and v.isdigit()]
         self._next = max(ids + [0]) + 1000
         self.parts, self.wires, self.used = [], [], {}
+        self.shift = (0, 0)                 # sheet units the whole drawing moved by _center
 
     def _id(self):
         self._next += 8
         return str(self._next)
 
     # ---------- parts
-    def add(self, kind, refdes, x, y, rot=0, value=None, model=None, freq=None):
+    def add(self, kind, refdes, x, y, rot=0, value=None, model=None, freq=None, offset=None, phase=None):
         """Place a part from the library at grid cell (x, y). value: '10k', '100n', 12 ...; model: catalog part
         dict (catalog.Catalog.part) to swap the SPICE model of a transistor/diode bundle."""
         if kind not in self.lib['parts']:
             raise KeyError('no %r in the part library (have %s)' % (kind, sorted(self.lib['parts'])))
+        extra = {k: v for k, v in (('freq', freq), ('offset', offset), ('phase', phase)) if v is not None}
+        if extra and kind not in SOURCES:
+            raise ValueError('%s: %s only work on %s, not %s' % (refdes, '/'.join(extra), ', '.join(SOURCES), kind))
         b = self.lib['parts'][kind]
         comp_item = xmlio.parse(b['component'])
         ports = [xmlio.parse(p) for p in b['ports']]
@@ -180,8 +184,8 @@ class Design:
         sym.set('Transformer-M20', _num(round(tx, 6)))
         sym.set('Transformer-M21', _num(round(ty, 6)))
         place_labels(sym, rot)
-        if value is not None or freq is not None:
-            self._set_value(kind, comp, symbol, value if value is not None else 1, freq)
+        if value is not None or extra:
+            self._set_value(refdes, kind, comp, symbol, value, **extra)
         if model is not None:
             self._set_model(b, comp, symbol, model)
         self.elements.insert(list(self.elements).index(self.circuit_item), comp_item)
@@ -190,41 +194,62 @@ class Design:
         self.objects.append(symbol)
         ET_item(self.circuit.find('Components'), comp_item.get('CiID'))
         part = Part(refdes, kind, comp_item, ports, symbol)
-        part.guid, part.bundle = guid, b
+        part.guid, part.bundle, part.at = guid, b, (x, y)
+        part.model_name = model['name'] if model is not None else None
         self.parts.append(part)
         return part
 
-    def _set_value(self, kind, comp, symbol, value, freq=None):
-        """Write a value everywhere the kind keeps it (text fields, parameter list, label)."""
-        text = value if isinstance(value, str) else _num(value)
-        num = _num(parse_value(text))
+    def _set_value(self, ref, kind, comp, symbol, value, freq=None, offset=None, phase=None):
+        """Check every field, then write it everywhere the kind keeps it (text fields, parameter list, label)."""
         pl = next(comp.iter('CiaParamList'), None)
         params = pl.find('parameters') if pl is not None else None
         doubles = pl.find('doubles') if pl is not None else None
+        if kind not in FIELDS or params is None:
+            raise ValueError('%s: setting a value on %s is not supported yet' % (ref, kind))
 
-        def param(i, t):
-            if params is not None and len(params) > i:
-                params[i].set('Value', xmlio.s(t))
-                if doubles is not None and len(doubles) > i:
-                    doubles[i].set('Value', _num(parse_value(t)))
-        units = {'resistor': 'Ω', 'capacitor': 'F', 'inductor': 'H', 'potentiometer': 'Ω'}
-        if kind in units:
+        def get(i):
+            return xmlio.unstr(params[i].get('Value'))
+
+        def put(i, t):
+            params[i].set('Value', xmlio.s(t))
+            if doubles is not None and len(doubles) > i:
+                doubles[i].set('Value', _num(parse_si(t)))
+
+        def chk(field, text, unit):
+            return check_value(ref, kind, field, text, unit)
+        if kind in ('resistor', 'capacitor', 'inductor', 'potentiometer'):
+            unit = FIELDS[kind][0][2]
+            text = chk('value', value, unit)
             cs = list(comp.iter('CiaCString'))
             cs[1].set('String', xmlio.s(text))
-            cs[2].set('String', xmlio.s(text + units[kind]))
-            param(1 if kind != 'potentiometer' else 5, text)
-            show = text + units[kind]
+            cs[2].set('String', xmlio.s(text + unit))
+            put(FIELDS[kind][0][1], text)
+            show = text + unit
         elif kind in ('dc_power', 'vcc'):
-            param(1, text)
+            text = chk('value', value, 'V')
+            put(1, text)
             show = text + 'V '
         elif kind in ('ac_voltage', 'ac_power'):
-            param(1, text)
-            f = freq if freq is not None else xmlio.unstr(params[5].get('Value')) if params is not None else '1k'
-            f = f if isinstance(f, str) else _num(f)
-            param(5, f)
-            show = '%sVpk \n%sHz \n0\u00b0 ' % (text, f)
-        else:
-            raise ValueError('setting a value on %s is not supported yet' % kind)
+            new = {1: chk('value', value, 'V'), 3: chk('offset', offset, 'V'), 5: chk('freq', freq, 'Hz'),
+                   11: chk('phase', phase, '\u00b0')}
+            for i, t in new.items():
+                if t is not None:
+                    put(i, t)
+            show = '%sV%s \n%sHz \n%s\u00b0 ' % (get(1), 'pk' if kind == 'ac_voltage' else 'rms', get(5), get(11))
+        else:                                   # pulse_voltage: value = pulsed level, offset = initial level
+            v2, v1 = chk('value', value, 'V'), chk('offset', offset, 'V')
+            f, ph = chk('freq', freq, 'Hz'), chk('phase', phase, '\u00b0')
+            if v1 is not None:
+                put(1, v1)
+            if v2 is not None:
+                put(3, v2)
+            if f is not None:                   # 50 % duty square wave
+                period = 1 / parse_si(f)
+                put(13, fmt_si(period))
+                put(11, fmt_si(period / 2))
+            if ph is not None:
+                put(5, fmt_si(parse_si(ph) / 360 * parse_si(get(13))))
+            show = '%sV %sV \n%ss %ss ' % (get(1), get(3), get(11), get(13))
         for t in symbol.iter('CIITSymTextCompValue'):
             t.set('Output', xmlio.s(show))
 
@@ -512,42 +537,16 @@ class Design:
             return
         dx = int(round((cx - (min(x for x, _ in pts) + max(x for x, _ in pts)) / 2) / GRID)) * GRID
         dy = int(round((cy - (min(y for _, y in pts) + max(y for _, y in pts)) / 2) / GRID)) * GRID
+        self.shift = (self.shift[0] + dx, self.shift[1] + dy)
         for p in self.parts:
             sym = p.symbol[0]
             sym.set('Transformer-M20', _num(float(sym.get('Transformer-M20')) + dx))
             sym.set('Transformer-M21', _num(float(sym.get('Transformer-M21')) + dy))
 
-    def _align(self, reach=5):
-        """Line up facing pins so their wire is straight: when two parts share a 2-pin net, the pins point at each
-        other and they are at most `reach` cells apart sideways, slide the smaller part (moved once at most)."""
-        moved = set()
-        for group in self._nets():
-            pins = [q for q in group if q.part.kind != 'ground']
-            if len(pins) != 2 or pins[0].part is pins[1].part:
-                continue
-            a, b = sorted(pins, key=lambda q: len(q.part.pins))      # a = smaller part
-            if a.part in moved:
-                continue
-            (ax, ay), (bx, by) = a.xy, b.xy
-            gap = lambda along, out: 0 if along * out >= 2 * GRID else along - out * 2 * GRID   # keep 2 cells apart
-            if a.out[0] == 0 and b.out[0] == 0 and a.out[1] == -b.out[1]:
-                d = (bx - ax, gap(by - ay, a.out[1]))                # vertical pins: same x
-                side = abs(d[0])
-            elif a.out[1] == 0 and b.out[1] == 0 and a.out[0] == -b.out[0]:
-                d = (gap(bx - ax, a.out[0]), by - ay)                # horizontal pins: same y
-                side = abs(d[1])
-            else:
-                continue
-            if 0 < side <= reach * GRID or (side == 0 and d != (0, 0)):
-                sym = a.part.symbol[0]
-                sym.set('Transformer-M20', _num(float(sym.get('Transformer-M20')) + d[0]))
-                sym.set('Transformer-M21', _num(float(sym.get('Transformer-M21')) + d[1]))
-                moved.add(a.part)
-
     def save(self, path, center=True):
-        self._align()
         if center:
             self._center()
+        self._check_overlaps()
         self._build_nets()
         self._bookkeeping(path)
         for e in self.root.iter():
@@ -558,12 +557,28 @@ class Design:
         container.write(xmlio.serialize(self.root), path)
         return path
 
+    def _check_overlaps(self):
+        """Fail before writing anything if two parts (drawing, pins or labels) cover each other."""
+        boxes = [(p, part_box(p)) for p in self.parts]
+        bad = []
+        for k, (p, a) in enumerate(boxes):
+            for q, b in boxes[k + 1:]:
+                if a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]:
+                    bad.append('%s and %s' % (p.refdes, q.refdes))
+        if bad:
+            cells = lambda p: '%s at %s' % (p.refdes, ','.join(_num(v) for v in p.at))
+            raise ValueError('parts overlap (drawing or labels): %s. Move them further apart; now %s'
+                             % ('; '.join(bad), ', '.join(cells(p) for p in self.parts)))
+
     def report(self):
-        """Text summary: every part's pins in grid cells, and the nets."""
-        lines = ['parts (pin: grid x,y):']
+        """Text summary: every part with the values written into the file, its pins in "at" grid cells, the nets."""
+        sx, sy = self.shift
+        lines = ['parts (values as written; pins in the same grid cells as "at"):']
         for p in self.parts:
-            pins = ', '.join('%s %d,%d' % (n, q.xy[0] // GRID, q.xy[1] // GRID) for n, q in p.pins.items())
-            lines.append('  %-6s %-14s %s' % (p.refdes, p.kind, pins))
+            pins = ' '.join('%s=%s,%s' % (n, _num((q.xy[0] - sx) / GRID), _num((q.xy[1] - sy) / GRID))
+                            for n, q in p.pins.items())
+            lines.append('  %-6s %-14s at %-7s %s | pins %s' % (p.refdes, p.kind, ','.join(_num(v) for v in p.at),
+                                                               ' '.join(fields(p)) or '-', pins))
         lines.append('nets:')
         n = 0
         for g in self._nets():
@@ -689,11 +704,87 @@ def ET_item(parent, ciid):
     return ET_sub(parent, 'Item', CiID=ciid)
 
 
-def parse_value(text):
-    m = re.match(r'\s*([-+\d.eE]+)\s*([a-zA-Zµ]*)', str(text))
-    if not m:
-        raise ValueError('bad value %r' % text)
-    mult = {'f': 1e-15, 'p': 1e-12, 'n': 1e-9, 'u': 1e-6, 'µ': 1e-6, 'm': 1e-3, 'k': 1e3, 'K': 1e3, 'M': 1e6,
-            'meg': 1e6, 'Meg': 1e6, 'G': 1e9, 'V': 1, '': 1}
-    s = m.group(2)
-    return float(m.group(1)) * mult.get(s, mult.get(s[:3], mult.get(s[:1], 1)))
+SOURCES = ('ac_voltage', 'ac_power', 'pulse_voltage')
+# kind: [(report name, parameter index, unit)] - indexes follow the part's Value tab in Multisim
+FIELDS = {
+    'resistor': [('R', 1, '\u03a9')], 'capacitor': [('C', 1, 'F')], 'inductor': [('L', 1, 'H')],
+    'potentiometer': [('R', 5, '\u03a9')], 'dc_power': [('V', 1, 'V')], 'vcc': [('V', 1, 'V')],
+    'ac_voltage': [('Vpk', 1, 'V'), ('offset', 3, 'V'), ('F', 5, 'Hz'), ('phase', 11, '\u00b0')],
+    'ac_power': [('Vrms', 1, 'V'), ('offset', 3, 'V'), ('F', 5, 'Hz'), ('phase', 11, '\u00b0')],
+    'pulse_voltage': [('V1', 1, 'V'), ('V2', 3, 'V'), ('delay', 5, 's'), ('width', 11, 's'), ('period', 13, 's')],
+}
+PREFIX = {'f': 1e-15, 'p': 1e-12, 'n': 1e-9, 'u': 1e-6, 'm': 1e-3, '': 1, 'k': 1e3, 'M': 1e6, 'G': 1e9}
+UNIT_SPELLINGS = {'\u03a9': ('\u03a9', 'ohm', 'Ohm', 'ohms', 'R'), 'F': ('F',), 'H': ('H',), 'V': ('V',),
+                  'Hz': ('Hz', 'hz', 'HZ'), '\u00b0': ('\u00b0', 'deg'), 's': ('s',)}
+_SI = re.compile(r'([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*(meg|Meg|MEG|[fpnu\u00b5mkKMG]?)\s*(\S*)$')
+
+
+def split_si(text, unit=None):
+    """'1.6k' -> (1600.0, '1.6k'): one number, optional SI prefix, optional unit, nothing else. None if not."""
+    m = _SI.match(str(text).strip())
+    if not m or (m.group(3) and m.group(3) not in UNIT_SPELLINGS.get(unit, ())):
+        return None
+    num = float(m.group(1))
+    pre = {'\u00b5': 'u', 'meg': 'M', 'Meg': 'M', 'MEG': 'M', 'K': 'k'}.get(m.group(2), m.group(2))
+    return num * PREFIX[pre], _num(num) + pre
+
+
+def parse_si(text):
+    """Number of a value already checked or read back from a file ('1.6k' -> 1600.0)."""
+    r = split_si(text)
+    if r is None:
+        raise ValueError('bad value %r' % (text,))
+    return r[0]
+
+
+def fmt_si(v):
+    """1.2e-08 -> '12n'."""
+    for p, m in (('G', 1e9), ('M', 1e6), ('k', 1e3), ('', 1), ('m', 1e-3), ('u', 1e-6), ('n', 1e-9), ('p', 1e-12)):
+        if abs(v) >= m * 0.9999999:
+            return _num(round(v / m, 6)) + p
+    return _num(v)
+
+
+def check_value(ref, kind, field, text, unit):
+    """Normalised text of a part field ('1.6k'), None if not given; ValueError naming the part and field if bad."""
+    if text is None:
+        return None
+    r = split_si(text if isinstance(text, str) else _num(text), unit)
+    if r is None:
+        hint = ' (frequency goes in "freq", offset in "offset", phase in "phase")' if kind in SOURCES else ''
+        raise ValueError('%s (%s): bad "%s" %r: use one number with an optional SI prefix and unit, like "1", '
+                         '"4.7k", "100n", "1%s"%s' % (ref, kind, field, text, unit, hint))
+    return r[1]
+
+
+def fields(part):
+    """['Vpk=1', 'F=1k', ...]: what the part's parameter list holds now, i.e. what Multisim will use."""
+    if part.kind not in FIELDS:
+        name = part.model_name or (part.bundle.get('name') if part.kind != 'ground' else None)
+        return ['part=%s' % name] if name else []
+    pl = next(part.comp_item.iter('CiaParamList'), None)
+    params = pl.find('parameters') if pl is not None else None
+    return ['%s=%s' % (n, xmlio.unstr(params[i].get('Value'))) for n, i, _ in FIELDS[part.kind]
+            if params is not None and len(params) > i]
+
+
+def part_box(part):
+    """Sheet box (x0, y0, x1, y1) of a part: drawing, pins and visible labels (Arial, ~0.6 em per char)."""
+    sym = part.symbol[0]
+    t = _xf(sym)
+    pts = [q.xy for q in part.pins.values()]
+    b = body_box(sym)
+    if b:
+        pts += [_apply(t, b[0], b[1]), _apply(t, b[2], b[3])]
+    for item in sym.find('Objects'):
+        c = item[0] if len(item) else None
+        if c is None or c.get('Class') not in TEXTS or c.get('Hidden') == '1':
+            continue
+        lines = [ln.strip() for ln in xmlio.unstr(c.get('Output', '')).replace('\ue001', '\n').split('\n')]
+        lines = [ln for ln in lines if ln]
+        if not lines:
+            continue
+        h = abs(float(c.get('Font-Height', -13)))
+        x, y = _apply(t, *_apply(_xf(c), 0, 0))
+        pts += [(x, y), (x + 0.6 * h * max(map(len, lines)), y + h * len(lines))]
+    return min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts)
