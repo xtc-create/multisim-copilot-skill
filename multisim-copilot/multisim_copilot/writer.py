@@ -101,7 +101,7 @@ class Part:
 
 class Design:
     def __init__(self, title, template=None, library=None):
-        self.title = re.sub(r'[^\w\-]', '_', title)
+        self.title = re.sub(r'[^\w\-]', '_', xmlio.plain(title)) or 'circuit'
         self.root = xmlio.parse(container.read(template or os.path.join(DATA, 'empty.ms14')))
         self.lib = parts.load_library(library or default_library())
         self.diagram = next(self.root.iter('CIITDiagram'))
@@ -269,21 +269,24 @@ class Design:
         inline = '.MODEL' in (sec.get('template') or '').upper()                  # LEDs carry the model in there
         if not sec.get('template') or not (sec.get('model') or inline) or sec.get('model_id') in ('DUMMY', 'EMPTY'):
             raise ValueError('%s: %s has no SPICE model in the database; pick another part' % (ref, part['name']))
-        template = fit_template(ref, kind, part['name'], sec['template'].replace('\r\n', '\n'),
+        clean = lambda t: xmlio.unstr('&UNI' + (t or '').replace('\r\n', '\n')).rstrip()     # database text, \u00b5 decoded
+        template = fit_template(ref, kind, part['name'], clean(sec['template']),
                                 {xmlio.unstr(p.get('PinName')) for p in symbol.iter('CIITPinSymbolComp')})
-        model = (sec['model'] or '').replace('\r\n', '\n')
+        model = clean(sec['model'])                       # Multisim never saves a blank line at its end
+        bare = lambda t: t.strip(' \n\ue001')
         old_tmpl = next((xmlio.unstr(e.get('String')) for e in comp.iter('CiaSpiceTmpltExprt')), None)
         for e in comp.iter('CiaSpiceTmpltExprt'):         # .MODEL and .SUBCKT parts need different templates
-            e.set('String', xmlio.s(template))
+            e.set('String', xmlio.s(template + '\n'))
         for c in comp.iter('CiaCollString'):
-            strings = list(c.find('strings'))             # 0 family, 1 part name, 3 name of the model, 5 model text
+            strings = list(c.find('strings'))
+            for it in strings:
+                if old_tmpl and bare(xmlio.unstr(it.get('Value', ''))) == bare(old_tmpl):      # same line, kept twice
+                    it.set('Value', xmlio.s(template))
+            # 0 family, 1 part name, 3 name of the model, 5 model text
             if len(strings) < 6 or xmlio.unstr(strings[1].get('Value', '')) != bundle['name']:
                 continue
             for i, v in ((0, part['family']), (1, part['name']), (3, sec['model_id'] if model else ''), (5, model)):
                 strings[i].set('Value', xmlio.s(v))       # the netlist calls the model by 3, so it must match 5
-            for it in strings[6:]:
-                if old_tmpl and xmlio.unstr(it.get('Value', '')).strip() == old_tmpl.strip():
-                    it.set('Value', xmlio.s(template))
         for t in symbol.iter('CIITSymTextCompValue'):
             t.set('Output', xmlio.s(part['name']))
 
@@ -559,9 +562,10 @@ class Design:
                 mi = L.find('ElectricalObject').find('ModifierInfo')
                 for k in list(mi):
                     mi.remove(k)
-                if named and (a, b) == links[0]:
-                    self._net_label(L, name)
-                    L.set('ShowWhenNetSet', '1')
+                if named:
+                    L.set('ShowWhenNetSet', '1')           # on every wire of the net, or Multisim hides the name
+                    if (a, b) == links[0]:
+                        self._net_label(L, name)
                 self.objects.append(link)
                 stub('CIITLinkComp', link_id)
                 ET_sub(tl, 'Item', ID=link_id, Class='CIITLinkComp')
@@ -588,7 +592,8 @@ class Design:
 
     # ---------- bookkeeping
     def _bookkeeping(self, path):
-        file_ = 'C:\\Multisim\\' + os.path.basename(path)     # Multisim stores a path; not the real one (user name in it)
+        base = xmlio.plain(os.path.basename(path))
+        file_ = 'C:\\Multisim\\' + base     # Multisim stores a path; not the real one (user name in it)
         cir = next(self.root.iter('CIRToInfoMap'))
         guids = next(self.root.iter('RefDesGUIDsForSave'))
         vpins = next(self.root.iter('ComponentPins'))
@@ -608,11 +613,12 @@ class Design:
                 ri.set('IRNumber', number)
                 d = ri.find('RefDesInfoData')
                 d.set('RefDes', re.sub(r'(!0!0!0)[^!]*(!0)', lambda m: m.group(1) + part.refdes + m.group(2), d.get('RefDes'), count=1))
+                d.set('RefDesStrSize', str(len(xmlio.unstr(d.get('RefDes')).replace('!0', '0')) + 2))
                 d.set('Prefix', xmlio.s(prefix))
                 d.set('Number', number)
                 cir.append(e)
                 prefixes.setdefault(prefix, []).append(int(number) if number.isdigit() else 0)
-            ET_sub(guids, 'Item', TreeInstancePath=xmlio.s('/%s/%s//%s/1/' % (file_, os.path.basename(path), self.title)),
+            ET_sub(guids, 'Item', TreeInstancePath=xmlio.s('/%s/%s//%s/1/' % (file_, base, self.title)),
                    TreeInstanceGuidPath=xmlio.s(self.tree_guids), CiCompGUID=xmlio.s(part.guid), InstanceGUID=_guid(),
                    Gateswap='-1', Pinswap='-1', ComponentSpaceing='-1', AnimationState='0', ComponentGroup='')
             for v in b['vpins']:

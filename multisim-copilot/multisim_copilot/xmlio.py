@@ -4,6 +4,7 @@ Multisim writes one element per line, no indentation, `<Tag a="1"/>` for empty e
 inside an attribute (standard XML parsers reject it, so it is swapped for a private character while parsed).
 Strings in attributes carry a type prefix: `&ASC` + ASCII text, or `&UNI` + text with `_uc1XXXX` escapes.
 """
+import unicodedata
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape
 
@@ -63,9 +64,14 @@ def s(text):
     """Python str -> Multisim attribute string ('' stays '', Multisim shows any prefix as text)."""
     if not text:
         return ''
-    if all(32 <= ord(c) < 127 for c in text):
+    if all(32 <= ord(c) < 127 or c in '\n\t' for c in text):
         return '&ASC' + text
     return '&UNI' + ''.join(c if 32 <= ord(c) < 127 or c == '\n' else '_uc1%04x' % ord(c) for c in text)
+
+
+def plain(text):
+    """ASCII only, accents dropped (Pun\u00eb -> Pune): for fields that take no escapes."""
+    return unicodedata.normalize('NFKD', text).encode('ascii', 'ignore').decode()
 
 
 def unstr(value):

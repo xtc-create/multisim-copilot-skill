@@ -9,7 +9,6 @@ Plot variables: `$net` = voltage of a named net, an expression like `$out/$in` =
 """
 import ast
 import re
-import unicodedata
 
 from . import xmlio
 
@@ -74,8 +73,7 @@ def num(v):
 
 def text(t):
     """Plain ASCII for SimState strings (no accents), with the format's own escapes."""
-    t = unicodedata.normalize('NFKD', t).encode('ascii', 'ignore').decode()
-    return re.sub(r'([\\{}])', r'\\\1', t)
+    return re.sub(r'([\\{}])', r'\\\1', xmlio.plain(t))
 
 
 def plot_vars(plot, names, sources=()):
