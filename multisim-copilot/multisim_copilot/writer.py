@@ -118,6 +118,7 @@ class Design:
         self.parts, self.wires, self.used = [], [], {}
         self.shift = (0, 0)                 # sheet units the whole drawing moved by _center
         self.drawn = []                     # wire pieces, once saved
+        self.models, self.show_nets = {}, True     # CiModel entries by name; write net names on the wires?
         self.net_names, self.analyses = {}, []     # pin -> net name the user gave; analyses to save
 
     def _id(self):
@@ -194,6 +195,7 @@ class Design:
             self._set_value(refdes, kind, comp, symbol, value, **extra)
         if model is not None:
             self._set_model(refdes, kind, b, comp, symbol, model)
+        self._link_model(comp)
         self.elements.insert(list(self.elements).index(self.circuit_item), comp_item)
         for p in ports:
             self.elements.insert(list(self.elements).index(self.circuit_item), p)
@@ -285,10 +287,42 @@ class Design:
             # 0 family, 1 part name, 3 name of the model, 5 model text
             if len(strings) < 6 or xmlio.unstr(strings[1].get('Value', '')) != bundle['name']:
                 continue
-            for i, v in ((0, part['family']), (1, part['name']), (3, sec['model_id'] if model else ''), (5, model)):
+            for i, v in ((0, part['family']), (1, part['name']), (3, sec['model_id']), (5, model)):
                 strings[i].set('Value', xmlio.s(v))       # the netlist calls the model by 3, so it must match 5
         for t in symbol.iter('CIITSymTextCompValue'):
-            t.set('Output', xmlio.s(part['name']))
+            t.set('Output', xmlio.s(part['name'] if kind != 'led' else ''))      # Multisim never labels an LED's type
+
+    def _link_model(self, comp):
+        """A part with model text points (Model=) to a CiModel entry that defines it as ID__FAMILY__1; parts share it.
+        Without the entry Multisim takes the name from the text's first line, and finds none if that is a comment."""
+        s = [xmlio.unstr(i.get('Value', '')) for i in next(comp.iter('CiaCollString')).find('strings')]
+        text = s[5].replace('\ue001', '\n') if len(s) > 13 else ''
+        if not text:
+            comp.attrib.pop('Model', None)
+            return
+        name = '%s__%s__1' % (s[3], s[0])
+        if name not in self.models:
+            text, n = re.subn(r'(?im)^(\s*\.(?:subckt|model)\s+)%s(?![^\s(])' % re.escape(s[3]), lambda m: m.group(1) + name, text, count=1)
+            if not n:
+                raise ValueError('the model text of %s does not define %s; pick another part' % (s[1], s[3]))
+            id_ = self._id()
+            item = ET_sub(self.elements, 'Item', CiID=id_, Class='CiModel')           # after the circuit
+            m = ET_sub(item, 'CiModel', Class='CiModel', LocalName=xmlio.s(name), ChangedByUser='0', Scope=self.circuit_item.get('CiID'))
+            a = ET_sub(m, 'Attributes')
+            ET_sub(a, 'Item')
+            ET_sub(ET_sub(a, 'Item'), 'CiaCString', Class='CiaCString', String=xmlio.s(text))
+            lists = ET_sub(ET_sub(a, 'Item'), 'CiaParamList', Class='CiaParamList')
+            for tag in ('doubles', 'strings', 'parameters', 'paramindicators'):
+                ET_sub(lists, tag)
+            count = ET_sub(ET_sub(a, 'Item'), 'CiaModelDataRefCount', Class='CiaModelDataRefCount', RefCnt='0')
+            strings = ET_sub(ET_sub(ET_sub(a, 'Item'), 'CiaCollString', Class='CiaCollString'), 'strings')
+            for v in [''] * 13 + [s[13]]:
+                ET_sub(strings, 'Item', Value=xmlio.s(v))
+            ET_item(self.circuit.find('Models'), id_)
+            self.models[name] = id_, count
+        id_, count = self.models[name]
+        count.set('RefCnt', str(int(count.get('RefCnt')) + 1))
+        comp.set('Model', id_)
 
     # ---------- named nets and analyses
     def name_net(self, name, pin):
@@ -562,14 +596,14 @@ class Design:
                 mi = L.find('ElectricalObject').find('ModifierInfo')
                 for k in list(mi):
                     mi.remove(k)
-                if named:
+                if named and self.show_nets:
                     L.set('ShowWhenNetSet', '1')           # on every wire of the net, or Multisim hides the name
-                    if (a, b) == links[0]:
-                        self._net_label(L, name)
+                if named and (a, b) == links[0]:
+                    self._net_label(L, name)
                 self.objects.append(link)
                 stub('CIITLinkComp', link_id)
                 ET_sub(tl, 'Item', ID=link_id, Class='CIITLinkComp')
-            if named:                                      # show the name on the wire, clear of parts and labels
+            if named and self.show_nets:                   # show the name on the wire, clear of parts and labels
                 text[0].set('Output', xmlio.s(name))
                 x, y = self._label_spot(drawn, len(name))
                 text[0].set('Transformer-M20', _num(x))

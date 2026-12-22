@@ -20,6 +20,7 @@ A wire entry with more than two pins chains them: a-b, b-c.
 
 Optional:
   "nets": {"out": "C1.1", "in": "V1.1"}        name the net a pin is on (letters, digits, _)
+  "show_nets": false                           keep those names but don't write them on the wires (default true)
   "analyses": [{"type": "ac", "start": "1", "stop": "1M", "points": 100, "sweep": "dec", "scale": "db",
                 "plot": ["V(out)/V(in)"], "title": "Bode"},
                {"type": "tran", "start": "0", "stop": "20m", "step": "10u", "plot": ["V(in)", "V(out)"]},
@@ -33,7 +34,7 @@ import math
 import re
 
 KEYS = {'ref', 'kind', 'at', 'rot', 'value', 'freq', 'offset', 'phase', 'part'}
-TOP = {'title', 'parts', 'wires', 'nets', 'analyses'}
+TOP = {'title', 'parts', 'wires', 'nets', 'show_nets', 'analyses'}
 
 from .writer import FIELDS, Design
 
@@ -92,6 +93,9 @@ def build(spec, out, catalog=None, library=None, template=None):
         if not isinstance(p, str):
             raise ValueError('net %r: give one pin like "C1.1", not %r' % (name, p))
         d.name_net(name, pin(p))
+    if not isinstance(spec.get('show_nets', True), bool):
+        raise ValueError('"show_nets" is true (net names written on the wires) or false (hidden)')
+    d.show_nets = spec.get('show_nets', True)
     an = spec.get('analyses', [])
     if not isinstance(an, list):
         raise ValueError('"analyses" is a list, like [{"type": "ac", "plot": ["V(out)"]}]')

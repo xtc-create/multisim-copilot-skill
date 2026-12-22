@@ -57,6 +57,7 @@ The parts database unpacks itself on first use (~10 s).
    (5 periods of the source; `"stop": "20m"` for another length). **DC bias / operating point** (transistor labs, Q-point):
    `{"type": "op", "plot": ["V(base)", "V(coll)-V(emit)", "I(V1)"]}`. Several analyses in one list run
    in order. `I()` works on voltage sources only.
+   Net names are written on the wires. If the user wants a clean drawing, add `"show_nets": false` (plots still work).
 4. **Build**. A bad value or parts/labels on top of each other stop the build with an error naming the part:
    fix the spec and build again. Then **look at the preview PNG** and read the report (it lists every value
    written). Fix every WARNING line. Wires across part bodies, or nets that differ from
