@@ -9,7 +9,6 @@
 Positions are grid cells (1 cell = 9 Multisim units, the sheet's snap grid). Parts are copied from bundles cut out
 of files Multisim saved (parts.py) and get fresh IDs and GUIDs; wires are routed with one bend.
 """
-import copy
 import math
 import os
 import re
@@ -162,7 +161,7 @@ class Design:
         comp.set('Circuit', self.circuit_item.get('CiID'))
         for p in ports:
             p[0].set('Component', comp_item.get('CiID'))
-        old_guid, guid = comp.get('InstanceID'), _guid()
+        guid = _guid()
         comp.set('InstanceID', guid)
         comp.set('LocalName', xmlio.s(refdes))
         for t in symbol.iter('CIITSymTextCompName'):
@@ -725,6 +724,8 @@ def split_si(text, unit=None):
     if not m or (m.group(3) and m.group(3) not in UNIT_SPELLINGS.get(unit, ())):
         return None
     num = float(m.group(1))
+    if not math.isfinite(num):
+        return None
     pre = {'\u00b5': 'u', 'meg': 'M', 'Meg': 'M', 'MEG': 'M', 'K': 'k'}.get(m.group(2), m.group(2))
     return num * PREFIX[pre], _num(num) + pre
 
@@ -750,6 +751,8 @@ def check_value(ref, kind, field, text, unit):
     if text is None:
         return None
     r = split_si(text if isinstance(text, str) else _num(text), unit)
+    if r is not None and r[0] <= 0 and (field == 'freq' or field == 'value' and unit in ('\u03a9', 'F', 'H')):
+        raise ValueError('%s (%s): "%s" must be more than 0, not %r' % (ref, kind, field, text))
     if r is None:
         hint = ' (frequency goes in "freq", offset in "offset", phase in "phase")' if kind in SOURCES else ''
         raise ValueError('%s (%s): bad "%s" %r: use one number with an optional SI prefix and unit, like "1", '

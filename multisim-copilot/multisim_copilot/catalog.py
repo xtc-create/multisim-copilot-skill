@@ -18,7 +18,7 @@ ANSI, DIN = 'ANSI', 'DIN'   # American and European (IEC) symbol sets
 
 class Catalog:
     def __init__(self, db, families=None):
-        self.db = sqlite3.connect(db)
+        self.db = sqlite3.connect(db, check_same_thread=False)   # read-only use; MCP may call from worker threads
         self.families, self.groups = {}, {}
         fam = families or os.path.join(os.path.dirname(db), 'families.json')
         if os.path.exists(fam):

@@ -19,6 +19,7 @@ Every ground symbol is named "0" in Multisim, so ground refs are only labels in 
 A wire entry with more than two pins chains them: a-b, b-c.
 """
 import json
+import math
 
 KEYS = {'ref', 'kind', 'at', 'rot', 'value', 'freq', 'offset', 'phase', 'part'}
 
@@ -31,6 +32,8 @@ def build(spec, out, catalog=None, library=None, template=None):
     d = Design(spec.get('title', 'circuit'), template=template, library=library)
     refs = {}
     for p in spec['parts']:
+        if not isinstance(p, dict) or not isinstance(p.get('ref'), str) or not isinstance(p.get('kind'), str):
+            raise ValueError('every part needs "ref" and "kind" as text: %r' % (p,))
         kind, ref = p['kind'], p['ref']
         unknown = set(p) - KEYS
         if unknown:
@@ -40,9 +43,15 @@ def build(spec, out, catalog=None, library=None, template=None):
         model = None
         if p.get('part'):
             if catalog is None:
-                raise ValueError('%s: "part" needs the catalog (build_catalog first)' % ref)
+                raise ValueError('%s: "part" needs the parts database (run  multisim-copilot setup)' % ref)
             model = catalog.part(p['part'])
-        x, y = p.get('at', (0, 0))
+        at = p.get('at', (0, 0))
+        if not (isinstance(at, (list, tuple)) and len(at) == 2 and all(
+                isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in at)):
+            raise ValueError('%s: "at" must be two numbers [x, y], not %r' % (ref, at))
+        if p.get('rot', 0) not in (0, 90, 180, 270):
+            raise ValueError('%s: "rot" must be 0, 90, 180 or 270, not %r' % (ref, p['rot']))
+        x, y = at
         refs[ref] = d.add(kind, '0' if kind == 'ground' else ref, x, y, p.get('rot', 0), p.get('value'), model,
                           p.get('freq'), p.get('offset'), p.get('phase'))
 
@@ -52,6 +61,8 @@ def build(spec, out, catalog=None, library=None, template=None):
             raise KeyError('wire names unknown part %r (parts: %s)' % (ref, ', '.join(refs)))
         return refs[ref][name or '1']
     for w in spec.get('wires', []):
+        if not (isinstance(w, list) and len(w) >= 2 and all(isinstance(s, str) for s in w)):
+            raise ValueError('each wire is a list of 2+ pins like ["R1.2", "C1.1"], not %r' % (w,))
         d.wire(*[pin(s) for s in w])
     d.save(out)
     return d
