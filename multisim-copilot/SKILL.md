@@ -47,6 +47,11 @@ The parts database unpacks itself on first use (~10 s).
    only, plus `freq`, `offset`, `phase` fields (`{"value": "1", "freq": "1k"}`). Never `"1V 1kHz"` in `value`. Pins: sources `1` (+) `2`;
    BJT `C B E`; FET `D G S`; diode/LED `A K`; op-amp `IN+ IN- OUT VS+ VS-`. A wire with 3+ pins chains them.
    Layout like a textbook: input left, output right, supply on top, ground bottom, 4+ cells between parts.
+   **Frequency response / Bode plot / AC analysis**: name the input and output nets (`"nets": {"in": "V1.1",
+   "out": "C1.1"}`) and add `"analyses": [{"type": "ac", "start": "1", "stop": "1M", "points": 100,
+   "scale": "db", "plot": ["V(out)/V(in)"], "title": "..."}]` (sweep dec/oct/lin, scale db/log/lin/oct). Pick
+   start/stop about 2 decades around the cut-off or resonance. Needs an AC source. Example:
+   `examples/ffu_bode.json`. Tell the user: open the file, press Run (F5), the Grapher shows the Bode plot.
 4. **Build**. A bad value or parts/labels on top of each other stop the build with an error naming the part:
    fix the spec and build again. Then **look at the preview PNG** and read the report (it lists every value
    written). Wires across part bodies, or nets that differ from
@@ -61,5 +66,5 @@ The parts database unpacks itself on first use (~10 s).
 ## Limits (0.1 base)
 - Values: resistor, capacitor, inductor, potentiometer, dc_power, vcc, ac and pulse sources (value, freq, offset, phase). Others keep
   their defaults: tell the user to double-click and set them in Multisim.
-- No instruments or analyses in the file yet: tell the user where to put a multimeter / oscilloscope.
+- Analyses: only the AC sweep so far. No instruments yet: tell the user where to put a multimeter / oscilloscope.
 - Symbols are ANSI style. The file has not been checked by Multisim: ask the user to report problems.

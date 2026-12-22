@@ -14,7 +14,7 @@ import os
 import re
 import uuid
 
-from . import container, parts, xmlio
+from . import analyses, container, parts, xmlio
 
 GRID = 9
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -117,6 +117,7 @@ class Design:
         self._next = max(ids + [0]) + 1000
         self.parts, self.wires, self.used = [], [], {}
         self.shift = (0, 0)                 # sheet units the whole drawing moved by _center
+        self.net_names, self.analyses = {}, []     # pin -> net name the user gave; analyses to save
 
     def _id(self):
         self._next += 8
@@ -273,6 +274,53 @@ class Design:
         for t in symbol.iter('CIITSymTextCompValue'):
             t.set('Output', xmlio.s(part['name']))
 
+    # ---------- named nets and analyses
+    def name_net(self, name, pin):
+        """Call the net that `pin` is on `name` (Multisim shows it on the wire; analyses plot V(name))."""
+        if not isinstance(name, str) or not analyses.NAME_RE.match(name.lower()) or name.lower() == 'gnd':
+            raise ValueError('net name %r: use a letter, then letters, digits or _ (max 16), not "gnd"' % (name,))
+        name = name.lower()
+        if name in self.net_names.values():
+            raise ValueError('net name %r is used twice' % name)
+        self.net_names[pin] = name
+
+    def ac_sweep(self, **settings):
+        """Save an AC sweep (start, stop, points, sweep, scale, plot, title); Run in Multisim starts it."""
+        self.analyses.append(analyses.check_ac(dict(settings, type='ac')))
+
+    def _named_nets(self):
+        """[(pins, name)]: ground nets are '0', named nets keep their name, the rest are numbered 1, 2, ..."""
+        out, n = [], 0
+        for group in self._nets():
+            names = {self.net_names[p] for p in group if p in self.net_names}
+            gnd = any(p.part.kind == 'ground' for p in group)
+            if len(names) > 1:
+                raise ValueError('net names %s are on the same net; keep one' % ', '.join(sorted(names)))
+            if gnd and names:
+                raise ValueError('net %r is the ground net, which is always called 0' % names.pop())
+            if not gnd and not names:
+                n += 1
+            out.append((group, '0' if gnd else names.pop() if names else str(n)))
+        used = {name for _, name in out}
+        for pin, name in self.net_names.items():
+            if name not in used:
+                raise ValueError('net %r: pin %r is not wired to anything' % (name, pin))
+        return out
+
+    def _net_label(self, link, name):
+        """Mark a wire with the user's net name, the way Multisim's own Net name dialog does."""
+        guid = _guid()
+        mi = link.find('ElectricalObject').find('ModifierInfo')
+        el = ET_sub(mi, 'Element', NetModifier=xmlio.s('NI_EWB_NET_NAME'))
+        ET_sub(el, 'Item', Value=xmlio.s(name), Guid=guid)
+        labels = next(self.root.iter('NetLabels'))
+        item = next((i for i in labels if i.get('TreeInstanceProxy') == xmlio.s(self.tree_guids)), None)
+        if item is None:
+            item = ET_sub(labels, 'Item', TreeInstanceProxy=xmlio.s(self.tree_guids))
+            ET_sub(item, 'Items')
+        ET_sub(item.find('Items'), 'CSchDesignNetLabel', Class='CSchDesignNetLabel', Modifier='4', Value='', ID=guid,
+               Priority='0', LastOverruleName=xmlio.s(name), LastNetName=xmlio.s(name), LastLocalName=xmlio.s(name))
+
     # ---------- wires
     def wire(self, *pins):
         """Connect pins in a chain: wire(a, b, c) = a-b and b-c."""
@@ -402,7 +450,6 @@ class Design:
     def _build_nets(self):
         net_tpl = self.lib['net']
         nodes_list = self.circuit.find('Nodes')
-        n = 0
         stubbed = set()
         taken = []
 
@@ -410,11 +457,7 @@ class Design:
             if id_ not in stubbed:
                 stubbed.add(id_)
                 ET_sub(self.refs, 'Item', ID=id_, Class=cls)
-        for group in self._nets():
-            is_ground = any(p.part.kind == 'ground' for p in group)
-            if not is_ground:
-                n += 1
-            name = '0' if is_ground else str(n)
+        for group, name in self._named_nets():
             node = xmlio.parse(net_tpl['node'])
             node_id = self._id()
             node.set('CiID', node_id)
@@ -480,6 +523,8 @@ class Design:
                 mi = L.find('ElectricalObject').find('ModifierInfo')
                 for k in list(mi):
                     mi.remove(k)
+                if name in self.net_names.values() and (a, b) == links[0]:
+                    self._net_label(L, name)
                 self.objects.append(link)
                 stub('CIITLinkComp', link_id)
                 ET_sub(tl, 'Item', ID=link_id, Class='CIITLinkComp')
@@ -546,7 +591,10 @@ class Design:
         if center:
             self._center()
         self._check_overlaps()
+        if self.analyses and not any(p.kind in SOURCES for p in self.parts):
+            raise ValueError('an AC sweep needs an AC source (%s) to drive the circuit' % ', '.join(SOURCES))
         self._build_nets()
+        analyses.write(self.root, self.analyses, set(self.net_names.values()))
         self._bookkeeping(path)
         for e in self.root.iter():
             if e.get('Title', '').startswith('&ASC') and e.get('DocType') == '&ASCSCH_CAPDESIGN':
@@ -579,11 +627,15 @@ class Design:
             lines.append('  %-6s %-14s at %-7s %s | pins %s' % (p.refdes, p.kind, ','.join(_num(v) for v in p.at),
                                                                ' '.join(fields(p)) or '-', pins))
         lines.append('nets:')
-        n = 0
-        for g in self._nets():
-            gnd = any(q.part.kind == 'ground' for q in g)
-            n += not gnd
-            lines.append('  %s: %s' % ('0' if gnd else n, ' '.join(map(repr, g))))
+        for g, name in self._named_nets():
+            lines.append('  %s: %s' % (name, ' '.join(map(repr, g))))
+        for a in self.analyses:
+            lines.append('analysis: AC sweep %sHz..%sHz, %s, %d points%s, scale %s, plot %s, title %r' % (
+                fmt_si(a['start']), fmt_si(a['stop']), a['sweep'], a['points'],
+                '/decade' if a['sweep'] == 'dec' else '/octave' if a['sweep'] == 'oct' else '', a['scale'],
+                ', '.join(a['plot']), a['title']))
+        if self.analyses:
+            lines.append('Run (F5) in Multisim starts the analysis; results open in the Grapher.')
         return '\n'.join(lines)
 
 

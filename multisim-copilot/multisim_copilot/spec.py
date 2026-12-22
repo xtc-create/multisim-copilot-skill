@@ -17,11 +17,19 @@ at = grid cell [x, y] (x right, y down); rot = 0/90/180/270; value = text with S
 part = a catalog part name whose SPICE model replaces the kind's default (transistors, diodes).
 Every ground symbol is named "0" in Multisim, so ground refs are only labels in this file.
 A wire entry with more than two pins chains them: a-b, b-c.
+
+Optional:
+  "nets": {"out": "C1.1", "in": "V1.1"}        name the net a pin is on (letters, digits, _)
+  "analyses": [{"type": "ac", "start": "1", "stop": "1M", "points": 100, "sweep": "dec", "scale": "db",
+                "plot": ["V(out)/V(in)"], "title": "Bode"}]
+     saved in the file as Multisim's batched analysis: Run (F5) starts it. sweep dec/oct/lin, scale db/log/lin/oct,
+     plot = V(net) of named nets, or an expression of them with + - * / ( ).
 """
 import json
 import math
 
 KEYS = {'ref', 'kind', 'at', 'rot', 'value', 'freq', 'offset', 'phase', 'part'}
+TOP = {'title', 'parts', 'wires', 'nets', 'analyses'}
 
 from .writer import Design
 
@@ -29,6 +37,11 @@ from .writer import Design
 def build(spec, out, catalog=None, library=None, template=None):
     if isinstance(spec, str):
         spec = json.load(open(spec))
+    if not isinstance(spec, dict):
+        raise ValueError('the circuit must be a JSON object with "parts" and "wires"')
+    unknown = set(spec) - TOP
+    if unknown:
+        raise ValueError('unknown top-level field(s) %s (allowed: %s)' % (', '.join(sorted(unknown)), ', '.join(sorted(TOP))))
     d = Design(spec.get('title', 'circuit'), template=template, library=library)
     refs = {}
     for p in spec['parts']:
@@ -64,6 +77,20 @@ def build(spec, out, catalog=None, library=None, template=None):
         if not (isinstance(w, list) and len(w) >= 2 and all(isinstance(s, str) for s in w)):
             raise ValueError('each wire is a list of 2+ pins like ["R1.2", "C1.1"], not %r' % (w,))
         d.wire(*[pin(s) for s in w])
+    nets = spec.get('nets', {})
+    if not isinstance(nets, dict):
+        raise ValueError('"nets" maps a name to a pin, like {"out": "C1.1"}')
+    for name, p in nets.items():
+        if not isinstance(p, str):
+            raise ValueError('net %r: give one pin like "C1.1", not %r' % (name, p))
+        d.name_net(name, pin(p))
+    an = spec.get('analyses', [])
+    if not isinstance(an, list):
+        raise ValueError('"analyses" is a list, like [{"type": "ac", "plot": ["V(out)"]}]')
+    for a in an:
+        if not isinstance(a, dict) or a.get('type') != 'ac':
+            raise ValueError('analysis %r: only {"type": "ac", ...} (AC sweep) is supported so far' % (a,))
+        d.ac_sweep(**{k: v for k, v in a.items() if k != 'type'})
     d.save(out)
     return d
 

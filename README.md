@@ -8,8 +8,9 @@ op-amps (with their SPICE models) is already inside.
 
 <p align="center"><img src="docs/ce_amp.png" width="45%"> <img src="docs/rc_lowpass.png" width="45%"></p>
 
-> **Early version (0.1).** Basic circuits work: parts, values, wires, ground. Instruments (multimeter, scope,
-> Bode plotter) and analyses (AC sweep, transient) aren't in yet. Always open the file in Multisim and check it.
+> **Early version (0.1).** Basic circuits work: parts, values, wires, ground, named nets and a ready AC sweep.
+> Instruments (multimeter, scope, Bode plotter) and the other analyses aren't in yet. Always open the file in
+> Multisim and check it.
 
 ## Install
 **claude.ai:** download [`multisim-copilot.zip`](multisim-copilot.zip) → Settings → Capabilities → Skills →
@@ -23,6 +24,8 @@ Start a new chat and say something like:
 - *"Build this circuit in Multisim"* + a photo of the schematic from your book
 - *"Make an LED circuit for 9 V with the right resistor"*
 - *"Common-emitter amplifier with a BC547B, 12 V supply, find I_C and V_CE and build it"*
+- *"RC low-pass with a 100 Hz cut-off, with the Bode plot ready"*: you get the file with an AC sweep inside,
+  so in Multisim you just press Run (F5)
 
 Claude picks the parts, writes the circuit, checks a preview image of it and gives you the `.ms14` file.
 
@@ -50,7 +53,8 @@ the parts from *your* Multisim install (all 57,000+ parts) and works with Claude
 and VS Code.
 
 ## What's next
-- [ ] Instruments and analyses (multimeter, scope, Bode plotter, AC sweep, transient)
+- [x] AC sweep (Bode plot) saved in the file
+- [ ] Instruments and the other analyses (multimeter, scope, Bode plotter, transient)
 - [ ] European (IEC) symbols
 - [ ] Automatic layout
 - [ ] ngspice check before saving
