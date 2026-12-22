@@ -9,5 +9,6 @@
   "wires": [["V1.1", "R1.1"], ["R1.2", "C1.1"], ["C1.2", "GND.1"], ["V1.2", "GND.1"]],
   "nets": {"in": "V1.1", "out": "C1.1"},
   "analyses": [{"type": "ac", "start": "1", "stop": "100k", "points": 100, "scale": "db",
-                "plot": ["V(out)/V(in)"], "title": "FFU - Bode"}]
+                "plot": ["V(out)/V(in)"], "title": "FFU - Bode"},
+               {"type": "tran", "start": "0", "stop": "50m", "plot": ["V(in)", "V(out)"], "title": "FFU - Transient"}]
 }

@@ -167,6 +167,11 @@ class Design:
         comp.set('LocalName', xmlio.s(refdes))
         for t in symbol.iter('CIITSymTextCompName'):
             t.set('Output', xmlio.s(refdes if kind != 'ground' else ''))
+        for e in symbol.iter('Element'):
+            for it in e:
+                it.set('Guid', _guid())
+                if e.get('NetModifier') == '&ASCNI_EWB_NET_GLOBAL':      # a supply symbol names its net, sheet-wide
+                    it.set('Value', xmlio.s(refdes))
         sym = symbol[0]
         rotate_drawing(sym, rot)
         sym.set('Transformer-M20', '0')
@@ -187,7 +192,7 @@ class Design:
         if value is not None or extra:
             self._set_value(refdes, kind, comp, symbol, value, **extra)
         if model is not None:
-            self._set_model(b, comp, symbol, model)
+            self._set_model(refdes, kind, b, comp, symbol, model)
         self.elements.insert(list(self.elements).index(self.circuit_item), comp_item)
         for p in ports:
             self.elements.insert(list(self.elements).index(self.circuit_item), p)
@@ -217,6 +222,8 @@ class Design:
 
         def chk(field, text, unit):
             return check_value(ref, kind, field, text, unit)
+        if kind in SOURCES:                     # never keep what the NI sample circuit happened to use
+            freq, offset, phase = ('50' if kind == 'ac_power' else '1k') if freq is None else freq, offset or 0, phase or 0
         if kind in ('resistor', 'capacitor', 'inductor', 'potentiometer'):
             unit = FIELDS[kind][0][2]
             text = chk('value', value, unit)
@@ -227,7 +234,7 @@ class Design:
             show = text + unit
         elif kind in ('dc_power', 'vcc'):
             text = chk('value', value, 'V')
-            put(1, text)
+            put(FIELDS[kind][0][1], text)
             show = text + 'V '
         elif kind in ('ac_voltage', 'ac_power'):
             new = {1: chk('value', value, 'V'), 3: chk('offset', offset, 'V'), 5: chk('freq', freq, 'Hz'),
@@ -239,69 +246,86 @@ class Design:
         else:                                   # pulse_voltage: value = pulsed level, offset = initial level
             v2, v1 = chk('value', value, 'V'), chk('offset', offset, 'V')
             f, ph = chk('freq', freq, 'Hz'), chk('phase', phase, '\u00b0')
-            if v1 is not None:
-                put(1, v1)
+            period = 1 / parse_si(f)            # 50 % duty square wave, 1 ns edges
+            put(1, v1)
             if v2 is not None:
                 put(3, v2)
-            if f is not None:                   # 50 % duty square wave
-                period = 1 / parse_si(f)
-                put(13, fmt_si(period))
-                put(11, fmt_si(period / 2))
-            if ph is not None:
-                put(5, fmt_si(parse_si(ph) / 360 * parse_si(get(13))))
+            put(5, fmt_si(parse_si(ph) % 360 / 360 * period))
+            for i in (7, 9):
+                put(i, fmt_si(min(1e-9, period / 100)))
+            put(11, fmt_si(period / 2))
+            put(13, fmt_si(period))
             show = '%sV %sV \n%ss %ss ' % (get(1), get(3), get(11), get(13))
         for t in symbol.iter('CIITSymTextCompValue'):
             t.set('Output', xmlio.s(show))
 
-    def _set_model(self, bundle, comp, symbol, part):
+    def _set_model(self, ref, kind, bundle, comp, symbol, part):
+        if part['family'] not in FAMILIES.get(kind, ()):
+            fits = [k for k, fams in FAMILIES.items() if part['family'] in fams and k in self.lib['parts']]
+            raise ValueError('%s: %s is a %s part, it does not fit kind "%s"%s' % (
+                ref, part['name'], part['family'], kind, '; use kind "%s"' % fits[0] if fits else ''))
         sec = part['sections'][0]
-        if not sec.get('model') or sec.get('model_id') == 'DUMMY':
-            raise ValueError('%s has no SPICE model in the database; pick another part' % part['name'])
-        old, model = bundle['name'], sec['model'].replace('\r\n', '\n')
+        inline = '.MODEL' in (sec.get('template') or '').upper()                  # LEDs carry the model in there
+        if not sec.get('template') or not (sec.get('model') or inline) or sec.get('model_id') in ('DUMMY', 'EMPTY'):
+            raise ValueError('%s: %s has no SPICE model in the database; pick another part' % (ref, part['name']))
+        template = fit_template(ref, kind, part['name'], sec['template'].replace('\r\n', '\n'),
+                                {xmlio.unstr(p.get('PinName')) for p in symbol.iter('CIITPinSymbolComp')})
+        model = (sec['model'] or '').replace('\r\n', '\n')
         old_tmpl = next((xmlio.unstr(e.get('String')) for e in comp.iter('CiaSpiceTmpltExprt')), None)
         for e in comp.iter('CiaSpiceTmpltExprt'):         # .MODEL and .SUBCKT parts need different templates
-            if sec.get('template'):
-                e.set('String', xmlio.s(sec['template']))
+            e.set('String', xmlio.s(template))
         for c in comp.iter('CiaCollString'):
-            for it in c.find('strings'):
-                v = xmlio.unstr(it.get('Value', ''))
-                if v == old:
-                    it.set('Value', xmlio.s(part['name']))
-                elif v.upper().startswith('.MODEL') or v.upper().startswith('.SUBCKT'):
-                    it.set('Value', xmlio.s(model))
-                elif old_tmpl and sec.get('template') and v.strip() == old_tmpl.strip():
-                    it.set('Value', xmlio.s(sec['template']))
+            strings = list(c.find('strings'))             # 0 family, 1 part name, 3 name of the model, 5 model text
+            if len(strings) < 6 or xmlio.unstr(strings[1].get('Value', '')) != bundle['name']:
+                continue
+            for i, v in ((0, part['family']), (1, part['name']), (3, sec['model_id'] if model else ''), (5, model)):
+                strings[i].set('Value', xmlio.s(v))       # the netlist calls the model by 3, so it must match 5
+            for it in strings[6:]:
+                if old_tmpl and xmlio.unstr(it.get('Value', '')).strip() == old_tmpl.strip():
+                    it.set('Value', xmlio.s(template))
         for t in symbol.iter('CIITSymTextCompValue'):
             t.set('Output', xmlio.s(part['name']))
 
     # ---------- named nets and analyses
     def name_net(self, name, pin):
         """Call the net that `pin` is on `name` (Multisim shows it on the wire; analyses plot V(name))."""
-        if not isinstance(name, str) or not analyses.NAME_RE.match(name.lower()) or name.lower() == 'gnd':
-            raise ValueError('net name %r: use a letter, then letters, digits or _ (max 16), not "gnd"' % (name,))
+        if not isinstance(name, str) or not analyses.NAME_RE.match(name.lower()) or name.lower() in analyses.RESERVED:
+            raise ValueError('net name %r: use a letter, then letters, digits or _ (max 16), and not a SPICE word '
+                             'like %s' % (name, ', '.join(sorted(analyses.RESERVED))))
         name = name.lower()
         if name in self.net_names.values():
             raise ValueError('net name %r is used twice' % name)
         self.net_names[pin] = name
 
-    def ac_sweep(self, **settings):
-        """Save an AC sweep (start, stop, points, sweep, scale, plot, title); Run in Multisim starts it."""
-        self.analyses.append(analyses.check_ac(dict(settings, type='ac')))
+    def analysis(self, type, **settings):
+        """Save an analysis in the file: 'ac' (start, stop, points, sweep, scale), 'tran' (start, stop) or 'op';
+        all take plot=[...] and title. Run (F5) in Multisim starts them."""
+        self.analyses.append(analyses.check(dict(settings, type=type)))
 
     def _named_nets(self):
-        """[(pins, name)]: ground nets are '0', named nets keep their name, the rest are numbered 1, 2, ..."""
+        """[(pins, name)]: ground nets are '0', a supply symbol (vcc) names its net, named nets keep their name, the
+        rest are numbered 1, 2, ..."""
         out, n = [], 0
+        supplies = {p.refdes.lower() for p in self.parts if p.kind == 'vcc'}
         for group in self._nets():
             names = {self.net_names[p] for p in group if p in self.net_names}
             gnd = any(p.part.kind == 'ground' for p in group)
+            vcc = {p.part.refdes for p in group if p.part.kind == 'vcc'}
             if len(names) > 1:
                 raise ValueError('net names %s are on the same net; keep one' % ', '.join(sorted(names)))
+            if len(vcc) > 1 or gnd and vcc:
+                raise ValueError('short circuit: %s on one net' % ' and '.join(sorted(vcc) + ['ground'] * gnd))
             if gnd and names:
                 raise ValueError('net %r is the ground net, which is always called 0' % names.pop())
-            if not gnd and not names:
+            if vcc and names - {v.lower() for v in vcc}:
+                raise ValueError('net %r is already named %s by its supply symbol; use V(%s)'
+                                 % (names.pop(), *vcc, *vcc))
+            if names & supplies and not vcc:
+                raise ValueError('net name %r is taken by a supply symbol' % names.pop())
+            if not gnd and not names and not vcc:
                 n += 1
-            out.append((group, '0' if gnd else names.pop() if names else str(n)))
-        used = {name for _, name in out}
+            out.append((group, '0' if gnd else vcc.pop() if vcc else names.pop() if names else str(n)))
+        used = {name.lower() for _, name in out}
         for pin, name in self.net_names.items():
             if name not in used:
                 raise ValueError('net %r: pin %r is not wired to anything' % (name, pin))
@@ -485,6 +509,8 @@ class Design:
             text[0].set('Transformer-M20', str(x0 + 3))
             text[0].set('Transformer-M21', str(y0 - 14))
             text[0].set('Output', '')
+            named = name in self.net_names.values()
+            drawn = []
             tl = text[0].find('Links')
             for k in list(tl):
                 tl.remove(k)
@@ -518,22 +544,42 @@ class Design:
                     pts.remove(k)
                 route = fixed.get((a, b)) or self._route(a, b, taken)
                 taken.extend(zip(route, route[1:]))
+                drawn.extend(zip(route, route[1:]))
                 for x, y in route:
                     ET_sub(pts, 'Item', X=str(int(x)), Y=str(int(y)))
                 mi = L.find('ElectricalObject').find('ModifierInfo')
                 for k in list(mi):
                     mi.remove(k)
-                if name in self.net_names.values() and (a, b) == links[0]:
+                if named and (a, b) == links[0]:
                     self._net_label(L, name)
+                    L.set('ShowWhenNetSet', '1')
                 self.objects.append(link)
                 stub('CIITLinkComp', link_id)
                 ET_sub(tl, 'Item', ID=link_id, Class='CIITLinkComp')
+            if named:                                      # show the name on the wire, clear of parts and labels
+                text[0].set('Output', xmlio.s(name))
+                x, y = self._label_spot(drawn, len(name))
+                text[0].set('Transformer-M20', _num(x))
+                text[0].set('Transformer-M21', _num(y))
             self.objects.append(text)
             stub('CODNodeTextComp', text_id)
 
+    def _label_spot(self, segments, chars):
+        """Top-left corner for a net name: over the middle of the longest free horizontal wire piece, else right of
+        the longest vertical one."""
+        w, h = 8 * chars, 13
+        boxes = [part_box(p) for p in self.parts]
+        spots = []
+        for (ax, ay), (bx, by) in segments:
+            flat = ay == by
+            spot = ((ax + bx - w) / 2, ay - h - 1) if flat else (ax + 3, (ay + by - h) / 2)
+            hit = sum(spot[0] < b[2] and b[0] < spot[0] + w and spot[1] < b[3] and b[1] < spot[1] + h for b in boxes)
+            spots.append((hit, not flat, -abs(bx - ax) - abs(by - ay), spot))
+        return min(spots)[3]
+
     # ---------- bookkeeping
     def _bookkeeping(self, path):
-        file_ = os.path.abspath(path)
+        file_ = 'C:\\Multisim\\' + os.path.basename(path)     # Multisim stores a path; not the real one (user name in it)
         cir = next(self.root.iter('CIRToInfoMap'))
         guids = next(self.root.iter('RefDesGUIDsForSave'))
         vpins = next(self.root.iter('ComponentPins'))
@@ -557,7 +603,7 @@ class Design:
                 d.set('Number', number)
                 cir.append(e)
                 prefixes.setdefault(prefix, []).append(int(number) if number.isdigit() else 0)
-            ET_sub(guids, 'Item', TreeInstancePath=xmlio.s('/%s/%s//%s/1/' % (file_, os.path.basename(file_), self.title)),
+            ET_sub(guids, 'Item', TreeInstancePath=xmlio.s('/%s/%s//%s/1/' % (file_, os.path.basename(path), self.title)),
                    TreeInstanceGuidPath=xmlio.s(self.tree_guids), CiCompGUID=xmlio.s(part.guid), InstanceGUID=_guid(),
                    Gateswap='-1', Pinswap='-1', ComponentSpaceing='-1', AnimationState='0', ComponentGroup='')
             for v in b['vpins']:
@@ -591,10 +637,16 @@ class Design:
         if center:
             self._center()
         self._check_overlaps()
-        if self.analyses and not any(p.kind in SOURCES for p in self.parts):
+        if any(a['type'] == 'ac' for a in self.analyses) and not any(p.kind in SOURCES for p in self.parts):
             raise ValueError('an AC sweep needs an AC source (%s) to drive the circuit' % ', '.join(SOURCES))
+        freqs = [f for f in map(source_freq, self.parts) if f]
+        for a in self.analyses:
+            if a['type'] == 'tran':
+                analyses.set_timing(a, freqs)
         self._build_nets()
-        analyses.write(self.root, self.analyses, set(self.net_names.values()))
+        vsources = {p.refdes.lower() for p in self.parts if p.kind in SOURCES + ('dc_power',)}
+        supplies = {p.refdes.lower() for p in self.parts if p.kind == 'vcc'}
+        analyses.write(self.root, self.analyses, set(self.net_names.values()) | supplies, vsources)
         self._bookkeeping(path)
         for e in self.root.iter():
             if e.get('Title', '').startswith('&ASC') and e.get('DocType') == '&ASCSCH_CAPDESIGN':
@@ -629,13 +681,25 @@ class Design:
         lines.append('nets:')
         for g, name in self._named_nets():
             lines.append('  %s: %s' % (name, ' '.join(map(repr, g))))
+        wired = {q for g in self._nets() for q in g}
+        loose = ['%s.%s' % (p.refdes, n) for p in self.parts if p.kind != 'ground'
+                 for n, q in p.pins.items() if q not in wired and not n.startswith('BAL')]
+        if loose:
+            lines.append('WARNING not connected: ' + ' '.join(loose))
+        if not any(p.kind == 'ground' for p in self.parts):
+            lines.append('WARNING no ground: Multisim cannot simulate this')
         for a in self.analyses:
-            lines.append('analysis: AC sweep %sHz..%sHz, %s, %d points%s, scale %s, plot %s, title %r' % (
-                fmt_si(a['start']), fmt_si(a['stop']), a['sweep'], a['points'],
-                '/decade' if a['sweep'] == 'dec' else '/octave' if a['sweep'] == 'oct' else '', a['scale'],
-                ', '.join(a['plot']), a['title']))
+            if a['type'] == 'ac':
+                how = 'AC sweep %sHz..%sHz, %s, %d points%s, scale %s' % (
+                    fmt_si(a['start']), fmt_si(a['stop']), a['sweep'], a['points'],
+                    '/decade' if a['sweep'] == 'dec' else '/octave' if a['sweep'] == 'oct' else '', a['scale'])
+            elif a['type'] == 'tran':
+                how = 'transient %ss..%ss, time step up to %ss' % tuple(fmt_si(a[k]) for k in ('start', 'stop', 'step'))
+            else:
+                how = 'DC operating point'
+            lines.append('analysis: %s, plot %s, title %r' % (how, ', '.join(a['plot']), a['title']))
         if self.analyses:
-            lines.append('Run (F5) in Multisim starts the analysis; results open in the Grapher.')
+            lines.append('Run (F5) in Multisim runs the analyses in this order; results open in the Grapher.')
         return '\n'.join(lines)
 
 
@@ -677,6 +741,9 @@ def body_box(sym):
         t = _xf(child)
         if child.get('pt0X') is not None:
             raw = [(float(child.get(k + 'X')), float(child.get(k + 'Y'))) for k in ('pt0', 'pt1')]
+        elif child.get('CenterX') is not None:                 # circles; an arc counts as its whole circle
+            c, r = [[float(child.get(k)) for k in ks] for ks in (('CenterX', 'CenterY'), ('Radius1', 'Radius2'))]
+            raw = [(c[0] + i * r[0], c[1] + j * r[1]) for i in (-1, 1) for j in (-1, 1)]
         else:
             p = child.find('Points')
             raw = [(float(i.get('X')), float(i.get('Y'))) for i in p] if p is not None else []
@@ -756,10 +823,17 @@ def ET_item(parent, ciid):
 
 
 SOURCES = ('ac_voltage', 'ac_power', 'pulse_voltage')
+# kind: database families whose parts have the same polarity and work on the kind's symbol
+FAMILIES = {
+    'bjt_npn': ('BJT_NPN', 'BJT_NRES', 'DARLINGTON_NPN'), 'bjt_pnp': ('BJT_PNP', 'BJT_PRES', 'DARLINGTON_PNP'),
+    'nmos': ('MOS_ENH_N', 'POWER_MOS_N'), 'pmos': ('MOS_ENH_P', 'POWER_MOS_P'),
+    'jfet_n': ('JFET_N',), 'jfet_p': ('JFET_P',), 'led': ('LED',), 'opamp': ('OPAMP',),
+    'diode': ('DIODE', 'SWITCHING_DIODE', 'SCHOTTKY_DIODE', 'ZENER'), 'zener': ('ZENER',),
+}
 # kind: [(report name, parameter index, unit)] - indexes follow the part's Value tab in Multisim
 FIELDS = {
     'resistor': [('R', 1, '\u03a9')], 'capacitor': [('C', 1, 'F')], 'inductor': [('L', 1, 'H')],
-    'potentiometer': [('R', 5, '\u03a9')], 'dc_power': [('V', 1, 'V')], 'vcc': [('V', 1, 'V')],
+    'potentiometer': [('R', 5, '\u03a9')], 'dc_power': [('V', 1, 'V')], 'vcc': [('V', 0, 'V')],
     'ac_voltage': [('Vpk', 1, 'V'), ('offset', 3, 'V'), ('F', 5, 'Hz'), ('phase', 11, '\u00b0')],
     'ac_power': [('Vrms', 1, 'V'), ('offset', 3, 'V'), ('F', 5, 'Hz'), ('phase', 11, '\u00b0')],
     'pulse_voltage': [('V1', 1, 'V'), ('V2', 3, 'V'), ('delay', 5, 's'), ('width', 11, 's'), ('period', 13, 's')],
@@ -768,6 +842,31 @@ PREFIX = {'f': 1e-15, 'p': 1e-12, 'n': 1e-9, 'u': 1e-6, 'm': 1e-3, '': 1, 'k': 1
 UNIT_SPELLINGS = {'\u03a9': ('\u03a9', 'ohm', 'Ohm', 'ohms', 'R'), 'F': ('F',), 'H': ('H',), 'V': ('V',),
                   'Hz': ('Hz', 'hz', 'HZ'), '\u00b0': ('\u00b0', 'deg'), 's': ('s',)}
 _SI = re.compile(r'([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*(meg|Meg|MEG|[fpnu\u00b5mkKMG]?)\s*(\S*)$')
+
+
+def fit_template(ref, kind, name, template, pins):
+    """A database part's SPICE line, rewritten for the pins on the kind's symbol. Dual parts call the pins of their
+    first half 1IN+, 1D ...; some op-amps say V+, V- or GND. Parts that need other pins (Tj, B2 ...) are refused."""
+    missing = []
+
+    def pin(m):
+        p = m.group(1)
+        for q in (p, p[1:] if p[0] == '1' else None, {'GND': 'VS-', 'V-': 'VS-', 'V+': 'VS+'}.get(p)):
+            if q in pins:
+                return '%t' + q
+        missing.append(p)
+        return m.group(0)
+    out = re.sub(r'%t(\S+)', pin, template)
+    if missing:
+        raise ValueError('%s: %s needs pin(s) %s, which the "%s" symbol does not have; pick another part'
+                         % (ref, name, ', '.join(missing), kind))
+    return out
+
+
+def source_freq(part):
+    """Hz of a signal source, None for other parts."""
+    v = dict(f.split('=', 1) for f in fields(part)) if part.kind in SOURCES else {}
+    return parse_si(v['F']) if 'F' in v else 1 / parse_si(v['period']) if 'period' in v else None
 
 
 def split_si(text, unit=None):

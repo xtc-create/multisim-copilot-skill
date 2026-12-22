@@ -21,17 +21,21 @@ A wire entry with more than two pins chains them: a-b, b-c.
 Optional:
   "nets": {"out": "C1.1", "in": "V1.1"}        name the net a pin is on (letters, digits, _)
   "analyses": [{"type": "ac", "start": "1", "stop": "1M", "points": 100, "sweep": "dec", "scale": "db",
-                "plot": ["V(out)/V(in)"], "title": "Bode"}]
-     saved in the file as Multisim's batched analysis: Run (F5) starts it. sweep dec/oct/lin, scale db/log/lin/oct,
-     plot = V(net) of named nets, or an expression of them with + - * / ( ).
+                "plot": ["V(out)/V(in)"], "title": "Bode"},
+               {"type": "tran", "start": "0", "stop": "20m", "step": "10u", "plot": ["V(in)", "V(out)"]},
+               {"type": "op", "plot": ["V(out)", "I(V1)"]}]
+     saved in the file as Multisim's batched analysis: Run (F5) runs them in order. AC: sweep dec/oct/lin,
+     scale db/log/lin/oct. tran: without stop it shows 5 periods of the source; step = longest time step, chosen
+     for smooth curves if left out. plot = V(net) of named nets (or of a vcc symbol), an expression of them with + - * / ( ), or I(source).
 """
 import json
 import math
+import re
 
 KEYS = {'ref', 'kind', 'at', 'rot', 'value', 'freq', 'offset', 'phase', 'part'}
 TOP = {'title', 'parts', 'wires', 'nets', 'analyses'}
 
-from .writer import Design
+from .writer import FIELDS, Design
 
 
 def build(spec, out, catalog=None, library=None, template=None):
@@ -51,8 +55,12 @@ def build(spec, out, catalog=None, library=None, template=None):
         unknown = set(p) - KEYS
         if unknown:
             raise ValueError('%s: unknown field(s) %s (allowed: %s)' % (ref, ', '.join(sorted(unknown)), ', '.join(sorted(KEYS))))
-        if ref in refs:
+        if not re.fullmatch(r'[A-Za-z0-9_]{1,16}' if kind in ('ground', 'vcc') else r'[A-Za-z][A-Za-z0-9_]{0,15}', ref):
+            raise ValueError('bad ref %r: use a letter, then letters, digits or _ (max 16), like "R1"' % ref)
+        if ref.lower() in {r.lower() for r in refs}:              # SPICE does not tell R1 from r1
             raise ValueError('duplicate ref %s' % ref)
+        if kind in FIELDS and p.get('value') is None:
+            raise ValueError('%s: give the %s a "value"' % (ref, kind))
         model = None
         if p.get('part'):
             if catalog is None:
@@ -88,9 +96,9 @@ def build(spec, out, catalog=None, library=None, template=None):
     if not isinstance(an, list):
         raise ValueError('"analyses" is a list, like [{"type": "ac", "plot": ["V(out)"]}]')
     for a in an:
-        if not isinstance(a, dict) or a.get('type') != 'ac':
-            raise ValueError('analysis %r: only {"type": "ac", ...} (AC sweep) is supported so far' % (a,))
-        d.ac_sweep(**{k: v for k, v in a.items() if k != 'type'})
+        if not isinstance(a, dict):
+            raise ValueError('each analysis is an object like {"type": "ac", "plot": ["V(out)"]}, not %r' % (a,))
+        d.analysis(**a)
     d.save(out)
     return d
 

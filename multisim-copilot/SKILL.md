@@ -30,6 +30,7 @@ The parts database unpacks itself on first use (~10 s).
    | medium npn / pnp | BD139 / BD140 | TIP31C / TIP32C |
    | n-JFET | BF256A | 2N5484, J201 |
    | small n-MOSFET | BS170 | 2N7000 |
+   | op-amp | TL072CP, LM358N | 741 (default) |
    | diode / zener | 1N4148, 1N4007 / BZX55C5V1 | 1N914, 1N4001 / 1N4733A |
 
    Check a name exists with `find` before using it.
@@ -52,9 +53,13 @@ The parts database unpacks itself on first use (~10 s).
    "scale": "db", "plot": ["V(out)/V(in)"], "title": "..."}]` (sweep dec/oct/lin, scale db/log/lin/oct). Pick
    start/stop about 2 decades around the cut-off or resonance. Needs an AC source. Example:
    `examples/ffu_bode.json`. Tell the user: open the file, press Run (F5), the Grapher shows the Bode plot.
+   **Signal over time** (what a scope shows): `{"type": "tran", "plot": ["V(in)", "V(out)"]}`
+   (5 periods of the source; `"stop": "20m"` for another length). **DC bias / operating point** (transistor labs, Q-point):
+   `{"type": "op", "plot": ["V(base)", "V(coll)-V(emit)", "I(V1)"]}`. Several analyses in one list run
+   in order. `I()` works on voltage sources only.
 4. **Build**. A bad value or parts/labels on top of each other stop the build with an error naming the part:
    fix the spec and build again. Then **look at the preview PNG** and read the report (it lists every value
-   written). Wires across part bodies, or nets that differ from
+   written). Fix every WARNING line. Wires across part bodies, or nets that differ from
    your list → move parts, change `rot`, build again. Up to 3 rounds.
 5. **Deliver**: the `.ms14` (SendUserFile / present it), one line on what it is and what to check in Multisim.
 
@@ -66,5 +71,5 @@ The parts database unpacks itself on first use (~10 s).
 ## Limits (0.1 base)
 - Values: resistor, capacitor, inductor, potentiometer, dc_power, vcc, ac and pulse sources (value, freq, offset, phase). Others keep
   their defaults: tell the user to double-click and set them in Multisim.
-- Analyses: only the AC sweep so far. No instruments yet: tell the user where to put a multimeter / oscilloscope.
+- Analyses: AC sweep, transient, DC operating point. No instruments yet: tell the user where to put a multimeter / oscilloscope.
 - Symbols are ANSI style. The file has not been checked by Multisim: ask the user to report problems.

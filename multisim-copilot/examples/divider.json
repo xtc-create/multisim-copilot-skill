@@ -53,5 +53,18 @@
    "GND.1",
    "V1.2"
   ]
+ ],
+ "nets": {
+  "mid": "R1.2"
+ },
+ "analyses": [
+  {
+   "type": "op",
+   "plot": [
+    "V(mid)",
+    "I(V1)"
+   ],
+   "title": "Divider - DC operating point"
+  }
  ]
 }
