@@ -1,0 +1,15 @@
+{"title": "opamp_TL072",
+ "parts": [
+  {"ref": "V1", "kind": "ac_voltage", "at": [2, 21], "value": "0.1", "freq": "1k"},
+  {"ref": "R1", "kind": "resistor", "at": [10, 10], "value": "1k"},
+  {"ref": "R2", "kind": "resistor", "at": [24, -6], "value": "9k"},
+  {"ref": "U1", "kind": "opamp", "at": [24, 12], "part": "TL072CP"},
+  {"ref": "VEE", "kind": "vcc", "at": [22, 2], "value": "-15"},
+  {"ref": "VCC", "kind": "vcc", "at": [22, 22], "rot": 180, "value": "15"},
+  {"ref": "GND", "kind": "ground", "at": [2, 28]},
+  {"ref": "GND2", "kind": "ground", "at": [5, 13]}],
+ "wires": [["V1.1", "U1.IN+"], ["V1.2", "GND.1"], ["R1.1", "GND2.1"], ["R1.2", "U1.IN-"], ["R2.1", "U1.IN-"], ["R2.2", "U1.OUT"],
+           ["VEE.VCC", "U1.VS-"], ["VCC.VCC", "U1.VS+"]],
+ "nets": {"in": "V1.1", "out": "U1.OUT"},
+ "analyses": [{"type": "op", "plot": ["V(out)", "V(vcc)", "V(vee)"], "title": "DC"},
+              {"type": "tran", "plot": ["V(in)", "V(out)"], "title": "Gain x10"}]}

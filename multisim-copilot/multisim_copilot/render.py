@@ -5,6 +5,7 @@ import tempfile
 from PIL import Image, ImageDraw, ImageFont
 
 from . import container, xmlio
+from .writer import font_px
 
 TEXTS = ('CIITSymTextCompName', 'CIITSymTextCompValue', 'CODNodeTextComp')
 SHAPES = ('CODLineComp', 'CODMultiLineComp', 'CODPolygonComp', 'CODRectComp', 'CODEllipseComp', 'CIITArcComp')
@@ -67,10 +68,11 @@ def _walk(e, t, out):
             (x0, y0), (x1, y1) = pts
             pts = [(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]
         if pts:
-            out['lines'].append(([_pt(here, *p) for p in pts], cls == 'CODPolygonComp'))
+            out['lines'].append(([_pt(here, *p) for p in pts], cls == 'CODPolygonComp' and inner.get('Brush-Style') == '0'))   # 1 = hollow
     elif cls in TEXTS and inner.get('Output'):
         lines = xmlio.unstr(inner.get('Output')).replace('\ue001', '\n').split('\n')
-        out['text'].append((_pt(here, 0, 0), '\n'.join(l.strip() for l in lines), cls == 'CODNodeTextComp'))
+        color = '#d62828' if cls == 'CODNodeTextComp' else 'black'
+        out['text'].append((_pt(here, 0, 0), '\n'.join(l.strip() for l in lines), color, font_px(inner)))
     elif cls == 'CIITLinkComp':
         out['wires'].append([(float(i.get('X')), float(i.get('Y'))) for i in inner.find('Points')])
         return
@@ -89,7 +91,7 @@ def render(path, png=None, scale=3):
     out = dict(lines=[], text=[], wires=[], round=[])
     for item in objs:
         _walk(item, (1, 0, 0, 1, 0, 0), out)
-    pts = [p for l, _ in out['lines'] for p in l] + [p for w in out['wires'] for p in w] + [p for l in out['round'] for p in l] + [p for p, _, _ in out['text']]
+    pts = [p for l, _ in out['lines'] for p in l] + [p for w in out['wires'] for p in w] + [p for l in out['round'] for p in l] + [t[0] for t in out['text']]
     if not pts:
         raise ValueError('nothing drawn')
     x0, y0 = min(p[0] for p in pts) - 30, min(p[1] for p in pts) - 30
@@ -109,8 +111,8 @@ def render(path, png=None, scale=3):
         for p in (w[0], w[-1]):
             q = f(p)
             d.ellipse([q[0] - 3, q[1] - 3, q[0] + 3, q[1] + 3], fill='#d62828')
-    font, full = _font(13 * scale)                   # real label size, so clashes show up here too
-    for p, t, net in out['text']:
-        d.text(f(p), t if full else t.replace('\u03a9', 'Ohm'), fill='#d62828' if net else 'black', font=font)
+    for p, t, color, px in out['text']:                # real label size, so clashes show up here too
+        font, full = _font(round(px * scale))
+        d.text(f(p), t if full else t.replace('\u03a9', 'Ohm'), fill=color, font=font)
     img.save(png)
     return png

@@ -1,0 +1,10 @@
+{"title": "rectifier_1N4007",
+ "parts": [
+  {"ref": "V1", "kind": "ac_voltage", "at": [0, 8], "value": "10", "freq": "50"},
+  {"ref": "D1", "kind": "diode", "at": [10, 0], "rot": 270, "part": "1N4007"},
+  {"ref": "C1", "kind": "capacitor", "at": [20, 8], "rot": 90, "value": "10u"},
+  {"ref": "R1", "kind": "resistor", "at": [29, 8], "rot": 90, "value": "10k"},
+  {"ref": "GND", "kind": "ground", "at": [10, 16]}],
+ "wires": [["V1.1", "D1.A"], ["D1.K", "C1.1", "R1.1"], ["C1.2", "R1.2", "V1.2", "GND.1"]],
+ "nets": {"in": "V1.1", "out": "C1.1"},
+ "analyses": [{"type": "tran", "plot": ["V(in)", "V(out)"], "title": "Rectifier"}]}

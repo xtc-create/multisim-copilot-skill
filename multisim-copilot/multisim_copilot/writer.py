@@ -117,6 +117,7 @@ class Design:
         self._next = max(ids + [0]) + 1000
         self.parts, self.wires, self.used = [], [], {}
         self.shift = (0, 0)                 # sheet units the whole drawing moved by _center
+        self.drawn = []                     # wire pieces, once saved
         self.net_names, self.analyses = {}, []     # pin -> net name the user gave; analyses to save
 
     def _id(self):
@@ -389,11 +390,18 @@ class Design:
         (x0, y0), (x1, y1) = sa, sb
         xm, ym = (x0 + x1) // 2 // GRID * GRID, (y0 + y1) // 2 // GRID * GRID
         mids = [[(x1, y0)], [(x0, y1)], [(xm, y0), (xm, y1)], [(x0, ym), (x1, ym)]]
+        away = lambda p, s, pin: (p[0] - s[0]) * pin.out[0] + (p[1] - s[1]) * pin.out[1] >= 0     # keeps the lead
+        for k in (-4, -3, -2, -1, 1, 2, 3, 4):          # detours, for when something is in the way
+            for p, q in [((x0, y + k * GRID), (x1, y + k * GRID)) for y in (y0, y1)] + \
+                        [((x + k * GRID, y0), (x + k * GRID, y1)) for x in (x0, x1)]:
+                if away(p, sa, a) and away(q, sb, b):
+                    mids.append([p, q])
         candidates = [[(ax, ay), sa] + m + [sb, (bx, by)] for m in mids]   # always a short straight lead off each pin
         if (ax == bx and a.out[1] == -b.out[1] != 0 and (by - ay) * a.out[1] > 0) or \
            (ay == by and a.out[0] == -b.out[0] != 0 and (bx - ax) * a.out[0] > 0):
             candidates.append([(ax, ay), (bx, by)])                          # pins face each other in line
-        boxes = [bx_ for bx_ in self._boxes()]
+        boxes = self._boxes()
+        labels = [box for p in self.parts for box in label_boxes(p)]
         others = [q.xy for p in self.parts for q in p.pins.values() if q is not a and q is not b]
 
         def clean(pts):
@@ -417,6 +425,7 @@ class Design:
                 for part, x0_, y0_, x1_, y1_ in boxes:
                     if lx < x1_ and hx > x0_ and ly < y1_ and hy > y0_:
                         c += 3000
+                c += sum(1000 for lx0, ly0, lx1, ly1 in labels if lx < lx1 and hx > lx0 and ly < ly1 and hy > ly0)
                 for (rx, ry), (sx, sy) in taken:   # running on top of another wire (a shared lead off one pin is fine)
                     if {(rx, ry), (sx, sy)} & {(ax, ay), (bx, by)}:
                         continue
@@ -475,7 +484,7 @@ class Design:
         net_tpl = self.lib['net']
         nodes_list = self.circuit.find('Nodes')
         stubbed = set()
-        taken = []
+        taken = self.drawn = []                    # every wire piece on the sheet
 
         def stub(cls, id_):
             if id_ not in stubbed:
@@ -598,7 +607,7 @@ class Design:
                 ri.set('IRPrefix', xmlio.s(prefix))
                 ri.set('IRNumber', number)
                 d = ri.find('RefDesInfoData')
-                d.set('RefDes', re.sub(r'(!0!0!0)[^!]*(!0)', lambda m: m.group(1) + part.refdes + m.group(2), d.get('RefDes'), 1))
+                d.set('RefDes', re.sub(r'(!0!0!0)[^!]*(!0)', lambda m: m.group(1) + part.refdes + m.group(2), d.get('RefDes'), count=1))
                 d.set('Prefix', xmlio.s(prefix))
                 d.set('Number', number)
                 cir.append(e)
@@ -684,6 +693,10 @@ class Design:
         wired = {q for g in self._nets() for q in g}
         loose = ['%s.%s' % (p.refdes, n) for p in self.parts if p.kind != 'ground'
                  for n, q in p.pins.items() if q not in wired and not n.startswith('BAL')]
+        for p in self.parts:                           # a rail or a crowded layout can still cross a label
+            if any(min(ax, bx) < x1 and max(ax, bx) > x0 and min(ay, by) < y1 and max(ay, by) > y0
+                   for x0, y0, x1, y1 in label_boxes(p) for (ax, ay), (bx, by) in self.drawn):
+                lines.append('WARNING a wire runs through the label of %s: move it or its neighbour' % p.refdes)
         if loose:
             lines.append('WARNING not connected: ' + ' '.join(loose))
         if not any(p.kind == 'ground' for p in self.parts):
@@ -767,6 +780,9 @@ def place_labels(sym, rot):
         cy = (y0 + y1) / 2
         spots = {'CIITSymTextCompName': (x1 + 1.5, cy - 24), 'CIITSymTextCompValue': (x1 + 1.5, cy - 8),
                  'CIITSymTextCompLocation': (x1 + 1.5, cy)}
+    elif rot % 360 == 180 and sum(1 for _ in sym.iter('CIITPinSymbolComp')) == 1:      # supply hanging down: both below
+        spots = {'CIITSymTextCompName': (x0 + 5, y1 + 2), 'CIITSymTextCompValue': (x0 + 5, y1 + 16),
+                 'CIITSymTextCompLocation': (x0 + 5, y1 + 30)}
     else:                          # horizontal
         spots = {'CIITSymTextCompName': (x0 + 5, y0 - 16), 'CIITSymTextCompValue': (x0 - 2, y1 + 2),
                  'CIITSymTextCompLocation': (x0 - 2, y1 + 10)}
@@ -922,14 +938,16 @@ def fields(part):
             if params is not None and len(params) > i]
 
 
-def part_box(part):
-    """Sheet box (x0, y0, x1, y1) of a part: drawing, pins and visible labels (Arial, ~0.6 em per char)."""
+def font_px(text):
+    """Height of a label in sheet units: Multisim stores -13 for 13 pixels, but 9 for 9 points."""
+    v = float(text.get('Font-Height', -13))
+    return -v if v < 0 else v * 96 / 72
+
+
+def label_boxes(part):
+    """Sheet boxes (x0, y0, x1, y1) of a part's visible labels (Arial, ~0.6 em per char)."""
     sym = part.symbol[0]
-    t = _xf(sym)
-    pts = [q.xy for q in part.pins.values()]
-    b = body_box(sym)
-    if b:
-        pts += [_apply(t, b[0], b[1]), _apply(t, b[2], b[3])]
+    t, out = _xf(sym), []
     for item in sym.find('Objects'):
         c = item[0] if len(item) else None
         if c is None or c.get('Class') not in TEXTS or c.get('Hidden') == '1':
@@ -938,7 +956,19 @@ def part_box(part):
         lines = [ln for ln in lines if ln]
         if not lines:
             continue
-        h = abs(float(c.get('Font-Height', -13)))
+        h = font_px(c)
         x, y = _apply(t, *_apply(_xf(c), 0, 0))
-        pts += [(x, y), (x + 0.6 * h * max(map(len, lines)), y + h * len(lines))]
+        out.append((x, y, x + 0.6 * h * max(map(len, lines)), y + h * len(lines)))
+    return out
+
+
+def part_box(part):
+    """Sheet box (x0, y0, x1, y1) of a part: drawing, pins and visible labels."""
+    pts = [q.xy for q in part.pins.values()]
+    b = body_box(part.symbol[0])
+    if b:
+        t = _xf(part.symbol[0])
+        pts += [_apply(t, b[0], b[1]), _apply(t, b[2], b[3])]
+    for x0, y0, x1, y1 in label_boxes(part):
+        pts += [(x0, y0), (x1, y1)]
     return min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts)
